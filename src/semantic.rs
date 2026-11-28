@@ -54,7 +54,7 @@ use std::{
     io::Read,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
@@ -76,6 +76,8 @@ const CHUNK_OVERLAP_CHARS: usize = 120;
 // Limit inference memory and CPU use per executor, not per machine.
 const BATCH_SIZE: usize = 16;
 const INFERENCE_THREADS: usize = 2;
+// Keep the expensive vocabulary across bursts, but not for the daemon's lifetime.
+const TOKENIZER_IDLE: Duration = Duration::from_secs(30);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -342,6 +344,7 @@ enum PlanningState {
     Local {
         selection: SelectionIdentity,
         tokenizer: Box<Tokenizer>,
+        last_used: Instant,
     },
     Remote {
         selection: SelectionIdentity,
@@ -361,6 +364,7 @@ impl PlanningState {
                 Some(tokenizer) => Self::Local {
                     selection: selection.key.clone(),
                     tokenizer: Box::new(tokenizer),
+                    last_used: Instant::now(),
                 },
                 None => Self::Remote {
                     selection: selection.key.clone(),
@@ -368,7 +372,15 @@ impl PlanningState {
             };
         }
         match self {
-            Self::Local { tokenizer, .. } => prepare_chunks(texts, Some(tokenizer)),
+            Self::Local {
+                tokenizer,
+                last_used,
+                ..
+            } => {
+                let chunks = prepare_chunks(texts, Some(tokenizer));
+                *last_used = Instant::now();
+                chunks
+            }
             Self::Remote { .. } => prepare_chunks(texts, None),
             Self::Uninitialized => unreachable!("planning initialization succeeded"),
         }
@@ -1602,13 +1614,21 @@ pub fn refresh(config: &Config) -> Result<()> {
     Planner::default().refresh(config)
 }
 
-/// One vocabulary per updater; prepared history remains in the semantic index.
+/// Reuse the vocabulary while active; prepared history remains in the semantic index.
 #[derive(Default)]
 pub struct Planner {
     tokenizer: PlanningTokenizer,
 }
 
 impl Planner {
+    pub fn release_idle(&mut self) {
+        if let PlanningTokenizer::Owned(PlanningState::Local { last_used, .. }) = &self.tokenizer
+            && last_used.elapsed() >= TOKENIZER_IDLE
+        {
+            self.tokenizer = PlanningTokenizer::default();
+        }
+    }
+
     pub fn selection_key(config: &Config) -> Result<SelectionIdentity> {
         Ok(Selection::from_config(config)?.key)
     }

@@ -204,13 +204,28 @@ fn run_daemon(directories: &Directories, interval: u64) -> Result<()> {
     let Some(daemon) = DaemonStartup::acquire(directories)?.claim()? else {
         return Ok(());
     };
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // Large temporary allocations raise glibc's adaptive mmap/trim thresholds,
+        // leaving tens of MiB in each retired import worker's arena. Fixing the
+        // trim threshold also disables that adaptation; malloc_trim alone cannot
+        // reclaim all of those pages. This process owns no inference runtime.
+        unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, 128 * 1024) };
+    }
     let mut embedding = EmbeddingUpdater::default();
     // Exiting ends the embedding thread with the process; an interrupted fill
     // keeps completed batches and the next updater resumes it.
     'running: while !daemon_stopping(directories)? {
         let config = Config::load(directories)?;
         embedding = embedding.collect();
-        match update_iteration(&config) {
+        let update = update_iteration(&config);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if matches!(embedding.work, EmbeddingWork::Idle(_)) {
+            // glibc can retain large freed import/planning arenas indefinitely.
+            // Reclaim their pages between jobs, including after tokenizer expiry.
+            unsafe { libc::malloc_trim(0) };
+        }
+        match update {
             Ok(Some(version)) => embedding = embedding.schedule(&config, &version),
             Ok(None) => {}
             Err(error) => eprintln!("background update: {error:#}"),
@@ -291,6 +306,10 @@ struct Failure {
 
 impl EmbeddingUpdater {
     fn collect(mut self) -> Self {
+        if let EmbeddingWork::Idle(planner) = &mut self.work {
+            planner.release_idle();
+            return self;
+        }
         let job = match self.work {
             EmbeddingWork::Running(job) if job.thread.is_finished() => job,
             _ => return self,
