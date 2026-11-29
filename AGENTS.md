@@ -14,12 +14,18 @@ trwl, a coding agent session history search tool.
 
 # Development checks
 
-- For Rust changes, use Cargo to compile and test during development, reusing
-  the local target directory. Use `direnv exec . <command>` when a local `.envrc`
-  supplies the devshell but the command does not inherit it.
-- Run Nix package and regression builds after Cargo checks pass and the changes
-  are ready for integration. Do not use Nix builds as the edit/compile loop:
-  changed sources cause a fresh package build, including its dependencies.
+- Use Cargo for local Rust verification, including final verification before
+  integration: `cargo check`, `cargo test`, and
+  `cargo clippy --all-targets -- -D warnings`, as appropriate to the change.
+  Reuse the local target directory. Use `direnv exec . <command>` when a local
+  `.envrc` supplies the devshell but the command does not inherit it.
+- Run CLI regression checks directly against a Cargo-built binary; see
+  `tests/README.md` for the harness and runtime requirements.
+- Do not run Nix package or regression builds as routine development or final
+  verification. Reserve them for checking Nix packaging behavior or an explicit
+  user request. CI runs the Nix regression build. Local Nix builds do not reuse
+  Cargo's local target directory; changed sources cause a fresh package build,
+  including its dependencies.
 
 # Tests
 
