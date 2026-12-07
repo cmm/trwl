@@ -1406,13 +1406,15 @@ fn jsonl(
             ));
             continue;
         };
+        // Rejected rows without native IDs still consume an occurrence.
         let native = value["uuid"]
             .as_str()
             .or(value["id"].as_str())
-            .or(message["id"].as_str());
-        // Native-ID rows and timestamp rejections still consume an occurrence.
-        let fallback = state.input_occurrences.allocate(&value);
-        let native = native.unwrap_or(&fallback);
+            .or(message["id"].as_str())
+            .map_or_else(
+                || Cow::Owned(state.input_occurrences.allocate(&value)),
+                Cow::Borrowed,
+            );
         let time = match value["timestamp"].as_str().map(timestamp).transpose() {
             Ok(time) => time.unwrap_or_default(),
             Err(error) => {
@@ -1430,7 +1432,7 @@ fn jsonl(
                 "assistant"
             });
         let tool_result = role == "toolResult";
-        let mut base = Record::new(provider, session, native, EventType::Message, path);
+        let mut base = Record::new(provider, session, &native, EventType::Message, path);
         base.parent_session_id = state.context.parent.clone();
         base.is_subagent =
             state.context.parent.is_some() || value["isSidechain"].as_bool().unwrap_or(false);
