@@ -257,10 +257,16 @@ impl Database {
         Ok(())
     }
 
-    fn read(path: &Path) -> Result<Self> {
+    fn read_snapshot(path: &Path) -> Result<Option<Self>> {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        Ok(Self { connection })
+        // Keep the transaction open until the operation ends and drops the connection.
+        connection.execute_batch("BEGIN")?;
+        if Self::validate_version(&connection)? == 0 {
+            return Ok(None);
+        }
+        Self::validate_schema(&connection, false)?;
+        Ok(Some(Self { connection }))
     }
 
     fn begin_write(&mut self) -> Result<Transaction<'_>> {
@@ -295,35 +301,38 @@ impl Database {
     }
 
     fn documents(
-        &mut self,
+        &self,
         selection: &SelectionIdentity,
         version: &ConversationRevision,
-    ) -> Result<Option<(Vec<EmbeddingDocument>, PreparationRegistry)>> {
+        registry: Option<&mut PreparationRegistry>,
+    ) -> Result<Option<Vec<EmbeddingDocument>>> {
         let tx = &self.connection;
         if !Mapping::read(tx, selection)?.matches(version) {
             return Ok(None);
         }
         let selection = selection.as_str();
         let mut documents = Vec::new();
-        let mut registry = PreparationRegistry::default();
-        {
-            let mut query =
-                tx.prepare("SELECT event,record FROM documents WHERE selection=? ORDER BY event")?;
-            let mut keys = tx
-                .prepare("SELECT key FROM chunks WHERE selection=? AND event=? ORDER BY ordinal")?;
-            let mut prepared_inputs =
-                tx.prepare("SELECT input,chunks FROM prepared WHERE selection=? AND event=?")?;
-            let mut rows = query.query([selection])?;
-            while let Some(row) = rows.next()? {
-                let event: String = row.get(0)?;
-                let bytes: Vec<u8> = row.get(1)?;
-                documents.push(EmbeddingDocument {
-                    record: rmp_serde::from_slice(&bytes)
-                        .context("invalid semantic index document")?,
-                    keys: keys
-                        .query_map(params![selection, event], |r| r.get(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?,
-                    prepared: prepared_inputs
+        let mut query =
+            tx.prepare("SELECT event,record FROM documents WHERE selection=? ORDER BY event")?;
+        let mut keys =
+            tx.prepare("SELECT key FROM chunks WHERE selection=? AND event=? ORDER BY ordinal")?;
+        let mut prepared_inputs = registry
+            .map(|registry| {
+                tx.prepare("SELECT input,chunks FROM prepared WHERE selection=? AND event=?")
+                    .map(|query| (registry, query))
+            })
+            .transpose()?;
+        let mut rows = query.query([selection])?;
+        while let Some(row) = rows.next()? {
+            let event: String = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            documents.push(EmbeddingDocument {
+                record: rmp_serde::from_slice(&bytes).context("invalid semantic index document")?,
+                keys: keys
+                    .query_map(params![selection, event], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                prepared: if let Some((registry, query)) = &mut prepared_inputs {
+                    query
                         .query_row(params![selection, event], |r| {
                             Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
                         })
@@ -334,11 +343,13 @@ impl Database {
                                 chunks: rmp_serde::from_slice(&chunks)?,
                             }))
                         })
-                        .transpose()?,
-                });
-            }
+                        .transpose()?
+                } else {
+                    None
+                },
+            });
         }
-        Ok(Some((documents, registry)))
+        Ok(Some(documents))
     }
 
     fn publish(
@@ -602,51 +613,49 @@ fn with_writer<T>(
 fn with_read<T>(
     config: &Config,
     selection: &SelectionIdentity,
-    operation: impl FnOnce(&mut Database) -> Result<T>,
+    operation: impl FnOnce(&Database) -> Result<T>,
 ) -> Result<T> {
     let directory = config.directories.cache.join("semantic");
     let path = directory.join(DATABASE);
-    // Initialization and conversion are completed before the operation snapshot.
-    // No application writer lock is acquired by an initialized SQL read.
-    let ready = if path.exists() {
-        let db = Database::read(&path)
-            .with_context(|| format!("opening semantic index {}", path.display()))?;
-        (|| -> Result<bool> {
-            if Database::validate_version(&db.connection)? != 1 {
-                return Ok(false);
-            }
-            Database::validate_schema(&db.connection, false)?;
-            Ok(
-                !matches!(Mapping::read(&db.connection, selection)?, Mapping::Absent)
-                    || (!directory
-                        .join(format!("{}.msgpack", selection.as_str()))
-                        .try_exists()?
-                        && !directory
-                            .join(format!("documents-{}.msgpack", selection.as_str()))
-                            .try_exists()?),
-            )
+    let snapshot = if path.exists() {
+        (|| -> Result<_> {
+            let Some(db) = Database::read_snapshot(&path)? else {
+                return Ok(None);
+            };
+            let ready = !matches!(Mapping::read(&db.connection, selection)?, Mapping::Absent)
+                || (!directory
+                    .join(format!("{}.msgpack", selection.as_str()))
+                    .try_exists()?
+                    && !directory
+                        .join(format!("documents-{}.msgpack", selection.as_str()))
+                        .try_exists()?);
+            Ok(ready.then_some(db))
         })()
         .with_context(|| format!("opening semantic index {}", path.display()))?
     } else {
-        false
+        None
     };
-    if !ready {
+    // A read that needs initialization or migration closes its snapshot before
+    // the writer lock is acquired. The writer rechecks readiness under that lock.
+    if snapshot.is_none() {
         with_database(config, selection, |_| Ok(()))?;
     }
-    read_snapshot(&path, operation)
+    with_snapshot(&path, snapshot, operation)
 }
 
-fn read_snapshot<T>(path: &Path, operation: impl FnOnce(&mut Database) -> Result<T>) -> Result<T> {
+fn with_snapshot<T>(
+    path: &Path,
+    snapshot: Option<Database>,
+    operation: impl FnOnce(&Database) -> Result<T>,
+) -> Result<T> {
     (|| {
-        let mut db = Database::read(path)?;
-        db.connection.execute_batch("BEGIN")?;
-        ensure!(
-            Database::validate_version(&db.connection)? == 1,
-            "semantic index requires initialization"
-        );
-        Database::validate_schema(&db.connection, false)?;
-        operation(&mut db)
-        // Dropping the connection ends this read transaction on every exit.
+        let db = match snapshot {
+            Some(db) => db,
+            None => {
+                Database::read_snapshot(path)?.context("semantic index requires initialization")?
+            }
+        };
+        operation(&db)
     })()
     .with_context(|| format!("reading semantic index {}", path.display()))
 }
@@ -705,8 +714,11 @@ pub(super) fn documents(
     config: &Config,
     selection: &SelectionIdentity,
     version: &ConversationRevision,
-) -> Result<Option<(Vec<EmbeddingDocument>, PreparationRegistry)>> {
-    with_read(config, selection, |db| db.documents(selection, version))
+    registry: Option<&mut PreparationRegistry>,
+) -> Result<Option<Vec<EmbeddingDocument>>> {
+    with_read(config, selection, |db| {
+        db.documents(selection, version, registry)
+    })
 }
 
 pub(super) fn covered(
@@ -719,16 +731,12 @@ pub(super) fn covered(
         return Ok(false);
     }
     // Scheduling never imports MessagePack or creates a store on an absent path.
-    let version_number = {
-        let db = Database::read(&path)
-            .with_context(|| format!("opening semantic index {}", path.display()))?;
-        Database::validate_version(&db.connection)
-            .with_context(|| format!("opening semantic index {}", path.display()))?
-    };
-    if version_number == 0 {
+    let snapshot = Database::read_snapshot(&path)
+        .with_context(|| format!("opening semantic index {}", path.display()))?;
+    if snapshot.is_none() {
         with_writer(config, |_, _| Ok(()))?;
     }
-    read_snapshot(&path, |db| {
+    with_snapshot(&path, snapshot, |db| {
         if !Mapping::read(&db.connection, selection)?.matches(version) {
             return Ok(false);
         }
@@ -1080,7 +1088,7 @@ mod tests {
         .unwrap();
         assert_eq!(observed, vectors.vectors);
         assert!(
-            documents(&config, &selection("model"), &revision("old"))
+            documents(&config, &selection("model"), &revision("old"), None)
                 .unwrap()
                 .is_none()
         );
@@ -1316,15 +1324,14 @@ mod tests {
         )
         .unwrap();
         assert!(
-            db.documents(&selection("model"), &revision("commit1"))
+            db.documents(&selection("model"), &revision("commit1"), None)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            db.documents(&selection("model"), &revision("commit2"))
+            db.documents(&selection("model"), &revision("commit2"), None)
                 .unwrap()
-                .unwrap()
-                .0[0]
+                .unwrap()[0]
                 .keys,
             ["next"]
         );
@@ -1408,7 +1415,7 @@ mod tests {
                 vectors.vectors
             );
             assert!(
-                super::documents(&config, &selection(model), &revision("old"))
+                super::documents(&config, &selection(model), &revision("old"), None)
                     .unwrap()
                     .is_some()
             );
@@ -1469,10 +1476,9 @@ mod tests {
         assert_eq!(cached.vectors.len(), 1);
         assert_eq!(cached.vectors["useful"], [1.0, 1.0]);
         assert_eq!(
-            super::documents(&config, &selection("model"), &revision("commit"))
+            super::documents(&config, &selection("model"), &revision("commit"), None)
                 .unwrap()
-                .unwrap()
-                .0[0]
+                .unwrap()[0]
                 .keys,
             ["useful"]
         );
@@ -1517,7 +1523,7 @@ mod tests {
         let snapshot = SnapshotFixture::new(&config, "first");
         let plan = snapshot.plan(mapped);
         assert!(
-            documents(&config, &selection("model"), &plan.version)
+            documents(&config, &selection("model"), &plan.version, None)
                 .unwrap()
                 .is_none()
         );
@@ -1567,10 +1573,9 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(
-            documents(&config, &selection("model"), &revision("commit"))
+            documents(&config, &selection("model"), &revision("commit"), None)
                 .unwrap()
-                .unwrap()
-                .0[0]
+                .unwrap()[0]
                 .keys,
             ["missing"]
         );

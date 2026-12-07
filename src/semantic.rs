@@ -577,6 +577,7 @@ struct DocumentPlan<'a> {
 }
 
 impl DocumentPlan<'_> {
+    #[cfg(test)]
     fn metadata(&self) -> DocumentMetadata<'_> {
         DocumentMetadata {
             selection: self.selection,
@@ -735,25 +736,27 @@ fn document_plan<'a>(
     tokenizer: &mut PlanningTokenizer,
 ) -> Result<DocumentPlan<'a>> {
     let version = index.version();
-    let (documents, materialization) =
-        if let Some((documents, registry)) = index::documents(config, &selection.key, &version)? {
-            let deferred = documents.iter().any(|document| {
-                document
-                    .keys
-                    .iter()
-                    .any(|key| !registry.chunks.contains_key(key))
-            });
-            (documents, Materialization { registry, deferred })
-        } else {
-            let (documents, inputs) = tokenizer.materialize(config, selection, index)?;
-            (
-                documents,
-                Materialization {
-                    registry: inputs,
-                    deferred: false,
-                },
-            )
-        };
+    let mut registry = PreparationRegistry::default();
+    let (documents, materialization) = if let Some(documents) =
+        index::documents(config, &selection.key, &version, Some(&mut registry))?
+    {
+        let deferred = documents.iter().any(|document| {
+            document
+                .keys
+                .iter()
+                .any(|key| !registry.chunks.contains_key(key))
+        });
+        (documents, Materialization { registry, deferred })
+    } else {
+        let (documents, inputs) = tokenizer.materialize(config, selection, index)?;
+        (
+            documents,
+            Materialization {
+                registry: inputs,
+                deferred: false,
+            },
+        )
+    };
     let plan = DocumentPlan {
         selection,
         index,
@@ -762,6 +765,19 @@ fn document_plan<'a>(
         materialization,
     };
     Ok(plan)
+}
+
+fn read_documents(
+    config: &Config,
+    selection: &Selection,
+    index: &ReadIndex,
+    tokenizer: &mut PlanningTokenizer,
+) -> Result<Vec<EmbeddingDocument>> {
+    if let Some(documents) = index::documents(config, &selection.key, &index.version(), None)? {
+        return Ok(documents);
+    }
+    let (documents, _) = tokenizer.materialize(config, selection, index)?;
+    Ok(documents)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1714,20 +1730,20 @@ fn coverage(config: &Config, report: &mut SemanticStatus) -> Result<()> {
         return Ok(());
     };
     let selection = Selection::from_config(config)?;
-    let plan = document_plan(
+    let documents = read_documents(
         config,
         &selection,
         &index,
         &mut PlanningTokenizer::default(),
     )?;
-    let mut coverage = KeyCoverage::new(plan.metadata().documents);
+    let mut coverage = KeyCoverage::new(&documents);
     index::scan_keys(config, &selection.key, |key| {
         coverage.observe(key);
         Ok(())
     })?;
     let mut ready_documents = 0;
     let mut searchable_documents = 0;
-    for document in &plan.documents {
+    for document in &documents {
         let document_keys = &document.keys;
         let ready = document_keys
             .iter()
@@ -1752,10 +1768,10 @@ fn coverage(config: &Config, report: &mut SemanticStatus) -> Result<()> {
         State::Pending
     };
     report.documents = Some(Coverage {
-        total: plan.documents.len(),
+        total: documents.len(),
         ready: ready_documents,
         searchable: Some(searchable_documents),
-        pending: plan.documents.len() - ready_documents,
+        pending: documents.len() - ready_documents,
     });
     report.chunks = Some(Coverage {
         total: total_chunks,
@@ -1809,23 +1825,26 @@ pub fn search(
     } else {
         PlanningTokenizer::default()
     };
+    if !fill_missing {
+        let documents = read_documents(config, &selection, index, &mut tokenizer)?;
+        let mut scores = Scores::new(&documents, &queries);
+        index::scan_vectors(config, &selection.key, |key, vector| {
+            scores.observe(key, vector)
+        })?;
+        return scores.finish().results(documents);
+    }
+
     let mut plan = document_plan(config, &selection, index, &mut tokenizer)?;
     let (metadata, materialization) = plan.split();
     let mut target = FillTarget::Query(Scores::new(metadata.documents, &queries));
-    if fill_missing {
-        fill(
-            config,
-            metadata,
-            materialization,
-            &mut tokenizer,
-            &mut executor,
-            &mut target,
-        )?;
-    } else {
-        index::scan_vectors(config, &selection.key, |key, vector| {
-            target.observe(key, vector)
-        })?;
-    }
+    fill(
+        config,
+        metadata,
+        materialization,
+        &mut tokenizer,
+        &mut executor,
+        &mut target,
+    )?;
     let FillTarget::Query(scores) = target else {
         unreachable!()
     };
@@ -1869,10 +1888,9 @@ pub(crate) mod tests {
             index::BuildHistory::Completed
         ));
         assert!(
-            index::documents(&config, &selection.key, &main.version())
+            index::documents(&config, &selection.key, &main.version(), None)
                 .unwrap()
                 .unwrap()
-                .0
                 .is_empty()
         );
         planner.refresh(&config).unwrap();
