@@ -2016,11 +2016,10 @@ fn update_with_parser(
     }
     let path = config.directories.data.join("index");
     match update_index(config, sources, &path, full, &mut parse, &guard) {
-        Err(error) if config.rebuild_incompatible() && incompatible(error.error()) => {
+        Err(error) if config.rebuild_incompatible() && incompatible(&error) => {
             rebuild::replace(config, sources, &path, &mut parse, &guard)
-                .map_err(ImportFailure::into_error)
         }
-        result => result.map_err(ImportFailure::into_error),
+        result => result,
     }
 }
 
@@ -2057,18 +2056,12 @@ mod rebuild {
             &mut dyn FnMut(&Record) -> Result<()>,
         ) -> Result<providers::Parsed>,
         update_lock: &File,
-    ) -> Result<ImportReport, ImportFailure> {
+    ) -> Result<ImportReport> {
         // Publication here means replacing the current index, not committing to
         // the candidate directory while building it.
-        match build(config, sources, parse, update_lock)
-            .map_err(ImportFailure::BeforePublication)?
-        {
+        match build(config, sources, parse, update_lock)? {
             Build::Incomplete(report) => Ok(report),
-            Build::Complete(candidate) => candidate
-                .exchange(current)
-                .map_err(ImportFailure::BeforePublication)?
-                .finish()
-                .map_err(ImportFailure::AfterPublication),
+            Build::Complete(candidate) => candidate.exchange(current)?.finish(),
         }
     }
 
@@ -2097,8 +2090,7 @@ mod rebuild {
             true,
             parse,
             update_lock,
-        )
-        .map_err(ImportFailure::into_error)?;
+        )?;
         if !report.completed() {
             return Ok(Build::Incomplete(report));
         }
@@ -2168,36 +2160,10 @@ fn update_index(
         &mut dyn FnMut(&Record) -> Result<()>,
     ) -> Result<providers::Parsed>,
     update_lock: &File,
-) -> Result<ImportReport, ImportFailure> {
-    match stage_index(config, sources, path, full, parse)
-        .map_err(ImportFailure::BeforePublication)?
-    {
+) -> Result<ImportReport> {
+    match stage_index(config, sources, path, full, parse)? {
         StagedImport::Unchanged(report) => Ok(report),
-        StagedImport::Ready(staging) => staging
-            .publish(update_lock)
-            .map_err(ImportFailure::BeforePublication)?
-            .shutdown()
-            .map_err(ImportFailure::AfterPublication),
-    }
-}
-
-enum ImportFailure {
-    BeforePublication(anyhow::Error),
-    AfterPublication(anyhow::Error),
-}
-
-impl ImportFailure {
-    fn error(&self) -> &anyhow::Error {
-        match self {
-            Self::BeforePublication(error) | Self::AfterPublication(error) => error,
-        }
-    }
-
-    fn into_error(self) -> anyhow::Error {
-        // Publication status is internal; keep the existing CLI error and chain.
-        match self {
-            Self::BeforePublication(error) | Self::AfterPublication(error) => error,
-        }
+        StagedImport::Ready(staging) => staging.publish(update_lock)?.shutdown(),
     }
 }
 
