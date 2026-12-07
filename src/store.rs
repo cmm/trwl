@@ -1580,7 +1580,7 @@ fn read_record(searcher: &Searcher, fields: Fields, address: DocAddress) -> Resu
 }
 
 fn message_hash(record: &Record) -> Result<Option<String>> {
-    ConversationMessage::view(record)
+    ConversationMessage::<&str, &Path, Cow<'_, str>>::new(record)
         .map(|message| Ok(digest(&[&serde_json::to_string(&message)?])))
         .transpose()
 }

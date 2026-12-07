@@ -208,33 +208,25 @@ pub struct SourceLocation {
 /// The input to conversation pairing. Only user messages supply result metadata;
 /// assistant payloads contribute visible text, grouping and ordering.
 #[derive(Serialize)]
-pub struct ConversationMessage {
-    pub session_id: String,
-    pub occurred_at: String,
+pub struct ConversationMessage<S = String, P = PathBuf, T = String> {
+    pub session_id: S,
+    pub occurred_at: S,
     pub sequence: u64,
-    pub event_id: String,
-    pub provider_message_id: Option<String>,
-    pub source: PathBuf,
-    pub text: String,
+    pub event_id: S,
+    pub provider_message_id: Option<S>,
+    pub source: P,
+    pub text: T,
     pub request: Option<Record>,
 }
 
-impl ConversationMessage {
-    pub fn new(record: &Record) -> Option<Self> {
-        let view = Self::view(record)?;
-        Some(Self {
-            session_id: view.session_id.into(),
-            occurred_at: view.occurred_at.into(),
-            sequence: view.sequence,
-            event_id: view.event_id.into(),
-            provider_message_id: view.provider_message_id.map(str::to_owned),
-            source: view.source.into(),
-            text: view.text.into_owned(),
-            request: view.request,
-        })
-    }
-
-    pub fn view(record: &Record) -> Option<ConversationMessageView<'_>> {
+impl<S, P, T> ConversationMessage<S, P, T> {
+    // Hashing borrows from the source; pairing owns messages beyond its lifetime.
+    pub fn new<'a>(record: &'a Record) -> Option<Self>
+    where
+        S: From<&'a str>,
+        P: From<&'a Path>,
+        T: From<Cow<'a, str>>,
+    {
         let text = record.message_text()?;
         let request = matches!(record.role, Some(Role::User)).then(|| Record {
             event_id: record.event_id.clone(),
@@ -258,31 +250,17 @@ impl ConversationMessage {
             sequence: record.sequence,
             is_subagent: record.is_subagent,
         });
-        Some(ConversationMessageView {
-            session_id: &record.session_id,
-            occurred_at: &record.occurred_at,
+        Some(Self {
+            session_id: record.session_id.as_str().into(),
+            occurred_at: record.occurred_at.as_str().into(),
             sequence: record.sequence,
-            event_id: &record.event_id,
-            provider_message_id: record.provider_message_id.as_deref(),
-            source: &record.source.path,
-            text,
+            event_id: record.event_id.as_str().into(),
+            provider_message_id: record.provider_message_id.as_deref().map(Into::into),
+            source: record.source.path.as_path().into(),
+            text: text.into(),
             request,
         })
     }
-}
-
-// Hashing borrows visible message text; pairing owns messages that outlive
-// their source records. Both use the same serialized field layout.
-#[derive(Serialize)]
-pub struct ConversationMessageView<'a> {
-    session_id: &'a str,
-    occurred_at: &'a str,
-    sequence: u64,
-    event_id: &'a str,
-    provider_message_id: Option<&'a str>,
-    source: &'a Path,
-    text: Cow<'a, str>,
-    request: Option<Record>,
 }
 
 impl Record {
