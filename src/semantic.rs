@@ -1660,7 +1660,7 @@ fn refresh_inner(config: &Config, rebuild: bool, tokenizer: &mut PlanningTokeniz
         return Ok(());
     };
     let selection = Selection::from_config(config)?;
-    // Repeating an interrupted rebuild resumes its committed batches.
+    // Repeating an interrupted rebuild reuses batches with compatible dimensions.
     if rebuild {
         index::begin_rebuild(config, &selection.key)?;
     }

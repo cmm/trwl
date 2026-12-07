@@ -329,6 +329,18 @@ def semantic_cache(case):
             [req["texts"] for req in api.requests[before:]] == [["cachebeacon"]],
             "unchanged fill re-embedded history",
         )
+        # An older writer could leave an interrupted selection with mutually
+        # incompatible vectors. Resuming those batches cannot repair the build.
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE builds SET complete=0")
+            db.execute(
+                "UPDATE vectors SET vector=zeroblob(12) "
+                "WHERE key=(SELECT key FROM vectors ORDER BY key LIMIT 1)"
+            )
+        rebuilt = case.json_command("semantic", "rebuild")
+        require(rebuilt["state"] == "ready", "rebuild retained mixed-width vectors")
+        hits = case.search("cachebeacon", "--events", backend="semantic")
+        require(len(hits["results"]) == 2, "rebuild did not restore both embeddings")
         with closing(sqlite3.connect(database)) as db, db:
             db.execute(
                 "DELETE FROM vectors WHERE key=(SELECT key FROM vectors ORDER BY key LIMIT 1)"

@@ -438,6 +438,23 @@ impl Database {
     }
 
     fn insert_vectors(tx: &Transaction<'_>, selection: &str, vectors: &Cache) -> Result<()> {
+        let Some(first) = vectors.vectors.values().next() else {
+            return Ok(());
+        };
+        let width = i64::try_from(size_of_val(first.as_slice()))?;
+        let stored_width: Option<i64> = tx
+            .query_row(
+                "SELECT length(vector) FROM vectors WHERE selection=? LIMIT 1",
+                [selection],
+                |row| row.get(0),
+            )
+            .optional()?;
+        ensure!(
+            width > 0
+                && stored_width.is_none_or(|stored| stored == width)
+                && vectors.vectors.values().all(|v| v.len() == first.len()),
+            "inconsistent embedding dimensions for semantic selection"
+        );
         // Keys identify model and input content; a stored vector is reusable.
         let mut insert = tx.prepare("INSERT OR IGNORE INTO vectors VALUES (?,?,?)")?;
         let mut exists = tx.prepare("SELECT 1 FROM vectors WHERE selection=? AND key=?")?;
@@ -654,17 +671,30 @@ pub(super) fn scan_vectors(
     with_read(config, selection, |db| db.scan_vectors(selection, consume))
 }
 
+fn valid_vector_bytes(bytes: i64) -> bool {
+    bytes > 0 && bytes % size_of::<f32>() as i64 == 0
+}
+
 pub(super) fn scan_keys(
     config: &Config,
     selection: &SelectionIdentity,
     mut consume: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
     with_read(config, selection, |db| {
+        // Older writers accepted inconsistent widths across batches. Do not
+        // count those keys as ready. SQLite can read a BLOB length without
+        // loading its contents into memory.
         let mut query = db
             .connection
-            .prepare("SELECT key FROM vectors WHERE selection=?")?;
+            .prepare("SELECT key,length(vector) FROM vectors WHERE selection=?")?;
         let mut rows = query.query([selection.as_str()])?;
+        let mut width = None;
         while let Some(row) = rows.next()? {
+            let bytes: i64 = row.get(1)?;
+            ensure!(
+                valid_vector_bytes(bytes) && *width.get_or_insert(bytes) == bytes,
+                "inconsistent embedding dimensions for semantic selection"
+            );
             consume(row.get_ref(0)?.as_str()?)?;
         }
         Ok(())
@@ -804,8 +834,8 @@ pub(super) fn mark_build_complete(config: &Config, plan: DocumentMetadata<'_>) -
 }
 
 pub(super) fn begin_rebuild(config: &Config, selection: &SelectionIdentity) -> Result<()> {
-    // Bypass legacy decoding even before history/plan reads. An unfinished SQL
-    // build resumes; a replacement row suppresses replay across crashes/retries.
+    // Bypass legacy decoding even before history/plan reads. A replacement row
+    // suppresses replay across crashes/retries.
     with_writer(config, |db, _| {
         let tx = db.begin_write()?;
         let unfinished: bool = tx.query_row(
@@ -814,7 +844,16 @@ pub(super) fn begin_rebuild(config: &Config, selection: &SelectionIdentity) -> R
             |r| r.get(0),
         )?;
         if unfinished {
-            return Ok(());
+            // Older writers could commit batches of different dimensions.
+            // Resume only if the committed vectors can belong to a single model.
+            let (min, max): (Option<i64>, Option<i64>) = tx.query_row(
+                "SELECT min(length(vector)), max(length(vector)) FROM vectors WHERE selection=?",
+                [selection.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if min == max && min.is_none_or(valid_vector_bytes) {
+                return Ok(());
+            }
         }
         tx.execute(
             "DELETE FROM selections WHERE selection=?",
@@ -1183,6 +1222,14 @@ mod tests {
             BuildHistory::Unfinished
         ));
         assert_eq!(load(&config, &selection("model")).unwrap().vectors.len(), 1);
+        // A valid batch in isolation can still be incompatible with earlier commits.
+        let (_, incompatible) = fixture("second", 3);
+        assert!(publish_batch(&config, plan.metadata(), &incompatible).is_err());
+        assert!(mark_build_complete(&config, plan.metadata()).is_err());
+        assert_eq!(
+            load(&config, &selection("model")).unwrap().vectors,
+            first.vectors
+        );
         publish_batch(&config, plan.metadata(), &second).unwrap();
         mark_build_complete(&config, plan.metadata()).unwrap();
         assert!(
@@ -1328,7 +1375,8 @@ mod tests {
                 .connection
                 .query_row("PRAGMA page_count", [], |r| r.get(0))?;
             db.connection.pragma_update(None, "max_page_count", pages)?;
-            let (large, vectors) = fixture("huge", 100_000);
+            let (mut large, vectors) = fixture("huge", 2);
+            large[0].record.text = "x".repeat(400_000);
             db.publish(
                 &selection("model"),
                 &revision("new"),

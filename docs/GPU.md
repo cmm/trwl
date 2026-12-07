@@ -4,8 +4,9 @@
 
 The first fill of a model selection embeds all history — whether
 started by `semantic rebuild`, `setup --wait` or the background
-updater, including after a model change. An
-interrupted build resumes its completed batches when repeated.
+updater, including after a model change. `semantic rebuild` reuses batches
+from an interrupted build if their vectors have the same valid width.
+Otherwise it restarts that model selection.
 `import --full` reparses history; it does not request a rebuild.
 
 Incremental updates also attempt GPU when the remaining embedding work
