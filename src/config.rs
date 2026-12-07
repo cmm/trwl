@@ -211,7 +211,10 @@ pub fn lock(root: &Path, name: &str) -> Result<File> {
 
 /// Take an exclusive lock on `root/name` unless another open file holds it.
 pub fn try_lock(root: &Path, name: &str) -> Result<Option<File>> {
-    let file = open_lock(root, name)?;
+    try_lock_file(open_lock(root, name)?)
+}
+
+pub fn try_lock_file(file: File) -> Result<Option<File>> {
     match whole_file_lock(&file, libc::F_OFD_SETLK) {
         Ok(_) => Ok(Some(file)),
         Err(error) if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) => Ok(None),

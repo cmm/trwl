@@ -242,6 +242,8 @@ pub enum Index {
 #[derive(Subcommand)]
 pub enum Daemon {
     Run {
+        #[arg(long, hide = true)]
+        inherit_lock: bool,
         #[arg(long, default_value_t = 2)]
         loop_interval_seconds: u64,
     },

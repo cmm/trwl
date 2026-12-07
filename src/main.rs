@@ -29,8 +29,11 @@ use report::{OverallStatus, Report, Running, State, Status};
 use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::process::CommandExt,
+    io::{Write, stdin},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::{fs::MetadataExt, process::CommandExt},
+    },
     path::Path,
     process::{Command as Process, Stdio},
     thread,
@@ -120,9 +123,13 @@ impl<'a> DaemonStartup<'a> {
             .open(self.directories.state.join("daemon.log"))?;
         let mut process = Process::new(std::env::current_exe()?);
         self.directories.child_environment(&mut process);
+        let Some(daemon) = self.claim()? else {
+            return Ok(());
+        };
+        // The same open-file-description lock covers spawn, exec and the update loop.
         process
-            .args(["daemon", "run"])
-            .stdin(Stdio::null())
+            .args(["daemon", "run", "--inherit-lock"])
+            .stdin(daemon.lock)
             .stdout(Stdio::null())
             .stderr(log);
         // The detached process owns no terminal or inherited pipe. Its file lock
@@ -139,8 +146,6 @@ impl<'a> DaemonStartup<'a> {
         thread::spawn(move || {
             let _ = child.wait();
         });
-        // Spawning does not claim daemon ownership. The child acquires startup
-        // anew after this guard is released; the parent never waits for it.
         Ok(())
     }
 
@@ -152,7 +157,7 @@ impl<'a> DaemonStartup<'a> {
         lock.set_len(0)?;
         lock.write_all(env!("CARGO_PKG_VERSION").as_bytes())?;
         drop(self);
-        Ok(Some(RunningDaemon { _lock: lock }))
+        Ok(Some(RunningDaemon { lock }))
     }
 }
 
@@ -188,10 +193,30 @@ fn stop_daemon(directories: &Directories) -> Result<()> {
 }
 
 struct RunningDaemon {
-    _lock: File,
+    lock: File,
 }
 
 impl RunningDaemon {
+    fn from_stdin(directories: &Directories) -> Result<Self> {
+        let lock = File::from(stdin().as_fd().try_clone_to_owned()?);
+        let inherited = lock.metadata()?;
+        let expected = fs::metadata(directories.data.join(DAEMON_LOCK))?;
+        ensure!(
+            (inherited.dev(), inherited.ino()) == (expected.dev(), expected.ino()),
+            "expected the daemon lock on stdin"
+        );
+        // Reassert ownership on the same open description; another owner's lock conflicts.
+        let lock =
+            config::try_lock_file(lock)?.context("daemon lock belongs to another updater")?;
+        // Only the close-on-exec duplicate may keep ownership. In particular, an
+        // inference subprocess inheriting stdin must not keep a stopped updater alive.
+        let null = File::open("/dev/null")?;
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self { lock })
+    }
+
     fn exit(self, embedding: EmbeddingUpdater) {
         // Dropping a job detaches it. Lock release must not wait for a fill;
         // process exit ends outstanding work, including an in-flight batch.
@@ -200,10 +225,7 @@ impl RunningDaemon {
     }
 }
 
-fn run_daemon(directories: &Directories, interval: u64) -> Result<()> {
-    let Some(daemon) = DaemonStartup::acquire(directories)?.claim()? else {
-        return Ok(());
-    };
+fn run_daemon(directories: &Directories, interval: u64, daemon: RunningDaemon) -> Result<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         // Large temporary allocations raise glibc's adaptive mmap/trim thresholds,
@@ -575,8 +597,16 @@ fn dispatch(cli: &Cli, directories: &Directories) -> Result<Report> {
         Command::Daemon { command } => match command {
             Daemon::Run {
                 loop_interval_seconds,
+                inherit_lock,
             } => {
-                run_daemon(directories, *loop_interval_seconds)?;
+                let daemon = if *inherit_lock {
+                    Some(RunningDaemon::from_stdin(directories)?)
+                } else {
+                    DaemonStartup::acquire(directories)?.claim()?
+                };
+                if let Some(daemon) = daemon {
+                    run_daemon(directories, *loop_interval_seconds, daemon)?;
+                }
                 Ok(Report::Stopped { stopped: true })
             }
             Daemon::Stop => {

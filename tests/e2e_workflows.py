@@ -218,6 +218,14 @@ def xdg_storage(case):
             not case.json_command("daemon", "status")["running"],
             "stop through another runtime directory did not reach the daemon",
         )
+        # Do not poll for startup between these commands: stop must account
+        # for the updater even before its first iteration.
+        case.command("setup")
+        case.command("daemon", "stop")
+        require(
+            not case.json_command("daemon", "status")["running"],
+            "an updater survived a stop immediately following setup",
+        )
     finally:
         case.env["XDG_RUNTIME_DIR"] = original["XDG_RUNTIME_DIR"]
         case.command("index", "mode", "manual")
