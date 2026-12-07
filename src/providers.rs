@@ -276,11 +276,15 @@ pub fn parser_revision(provider: Provider) -> u32 {
 }
 
 fn text(value: &Value) -> String {
-    text_parts(value).join("\n")
+    text_parts(value).collect::<Vec<_>>().join("\n")
 }
 
-fn selected_part(provider: Provider, value: &Value) -> bool {
-    selected_form(provider, value).is_some()
+fn has_joined_text(value: &Value) -> bool {
+    let mut parts = text_parts(value);
+    // Two empty parts still contribute a separator.
+    parts
+        .next()
+        .is_some_and(|first| !first.is_empty() || parts.next().is_some())
 }
 
 #[derive(Clone, Copy)]
@@ -312,7 +316,7 @@ fn block_form(value: &Value) -> Option<SelectedForm> {
     }
 }
 
-fn select_part(body: &mut Body, pointer: String, value: &Value, form: SelectedForm) -> usize {
+fn select_part(body: &mut Body, pointer: String, value: &Value, form: SelectedForm) {
     let fields: &[(&str, OpaqueKind)] = match form {
         SelectedForm::Opencode => &[
             ("data", OpaqueKind::Data),
@@ -343,45 +347,20 @@ fn select_part(body: &mut Body, pointer: String, value: &Value, form: SelectedFo
     body.select(Selection {
         target: Target::Node(pointer),
         opaque,
-    })
-}
-
-fn push_selected(body: &mut Body, node: usize, value: &Value, form: SelectedForm) {
-    match form {
-        SelectedForm::Codex => {
-            for key in ["summary", "content"] {
-                let parts = text_parts(&value[key]);
-                if !parts.join("\n").is_empty() {
-                    for text in parts {
-                        body.push(text, Some(node));
-                    }
-                }
-            }
-        }
-        SelectedForm::Opencode => body.push(&text(&value["text"]), Some(node)),
-        SelectedForm::Pi | SelectedForm::Thinking => {
-            if let Some(text) = value["thinking"].as_str() {
-                body.push(text, Some(node));
-            }
-        }
-        SelectedForm::Redacted => {}
-    }
+    });
 }
 
 fn compose_copilot(record: &mut Record, kind: NativeEventKind) -> Result<()> {
     let value = &record.structured_content;
     let mut body = Body::default();
     if kind == NativeEventKind::CopilotAssistantDetail {
-        let node = body.select(Selection {
+        value["content"]
+            .as_str()
+            .context("message content missing")?;
+        body.select(Selection {
             target: Target::Node(String::new()),
             opaque: Vec::new(),
         });
-        body.push(
-            value["content"]
-                .as_str()
-                .context("message content missing")?,
-            Some(node),
-        );
     } else {
         let members: Vec<_> = ["reasoningText", "reasoningOpaque", "encryptedContent"]
             .into_iter()
@@ -389,12 +368,13 @@ fn compose_copilot(record: &mut Record, kind: NativeEventKind) -> Result<()> {
             .map(str::to_owned)
             .collect();
         if members.is_empty() && value.get("reasoningBlocks").is_none() {
+            record.text = text(&value["content"]);
             return Ok(());
         }
         if let Some(content) = value.get("content") {
             body.ordinary();
             for text in text_parts(content) {
-                body.push(text, None);
+                body.push(text);
             }
         }
         if !members.is_empty() {
@@ -409,16 +389,13 @@ fn compose_copilot(record: &mut Record, kind: NativeEventKind) -> Result<()> {
                 kind,
             })
             .collect();
-            let node = body.select(Selection {
+            body.select(Selection {
                 target: Target::Fields {
                     object: String::new(),
                     members,
                 },
                 opaque,
             });
-            if let Some(text) = value["reasoningText"].as_str() {
-                body.push(text, Some(node));
-            }
         }
         if let Some(envelope) = value.get("reasoningBlocks") {
             let envelope = envelope.as_object().context("invalid content container")?;
@@ -429,13 +406,12 @@ fn compose_copilot(record: &mut Record, kind: NativeEventKind) -> Result<()> {
                     arrays.push(array);
                     for (position, part) in parts.iter().enumerate() {
                         if let Some(form) = block_form(part) {
-                            let node = select_part(
+                            select_part(
                                 &mut body,
                                 format!("/reasoningBlocks/{}/{position}", array.name()),
                                 part,
                                 form,
                             );
-                            push_selected(&mut body, node, part, form);
                         } else {
                             body.ordinary();
                         }
@@ -457,21 +433,31 @@ fn compose_copilot(record: &mut Record, kind: NativeEventKind) -> Result<()> {
     body.finish(record)
 }
 
-fn text_parts(value: &Value) -> Vec<&str> {
-    if let Some(text) = value.as_str() {
-        vec![text]
-    } else {
-        value
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|part| {
-                part.get("text")
-                    .or_else(|| part.get("thinking"))
-                    .and_then(Value::as_str)
-            })
-            .collect()
+fn text_parts(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_str()
+        .into_iter()
+        .chain(value.as_array().into_iter().flatten().filter_map(part_text))
+}
+
+fn part_text(part: &Value) -> Option<&str> {
+    part.get("text")
+        .or_else(|| part.get("thinking"))
+        .and_then(Value::as_str)
+}
+
+fn ordinary_message_text(provider: Provider, value: &Value) -> String {
+    if provider != Provider::Opencode {
+        return text(&value["content"]);
     }
+    if value["type"] != "assistant" {
+        return text(&value["text"]);
+    }
+    let content = text(&value["content"]);
+    let mut parts = vec![content.as_str()];
+    strings(&value["error"], &mut parts);
+    parts.retain(|s| !s.is_empty());
+    parts.join("\n")
 }
 
 /// Retain provenance while composing native message parts. Tool records and
@@ -485,55 +471,40 @@ fn compose_message(record: &mut Record) -> Result<()> {
     }
     let value = &record.structured_content;
     let mut body = Body::default();
+    let opencode_assistant = record.provider == Provider::Opencode && value["type"] == "assistant";
     if matches!(record.provider, Provider::Opencode | Provider::Codex)
-        && selected_part(record.provider, value)
+        && let Some(form) = selected_form(record.provider, value)
     {
-        let form = selected_form(record.provider, value).context("invalid content owner")?;
-        let node = select_part(&mut body, String::new(), value, form);
-        push_selected(&mut body, node, value, form);
-    } else if let Some(parts) = value["content"].as_array() {
-        if !(matches!(record.provider, Provider::Pi | Provider::Claude)
-            || record.provider == Provider::Opencode && value["type"] == "assistant")
-        {
-            return Ok(());
-        }
-        if !parts
+        select_part(&mut body, String::new(), value, form);
+    } else if (matches!(record.provider, Provider::Pi | Provider::Claude) || opencode_assistant)
+        && let Some(parts) = value["content"].as_array()
+        && parts
             .iter()
-            .any(|part| selected_part(record.provider, part))
-        {
-            return Ok(());
-        }
+            .any(|part| selected_form(record.provider, part).is_some())
+    {
         // OpenCode v2 appends errors after its content, excluding an empty
         // composed content body. Other readers preserve empty text parts.
-        let empty_content =
-            record.provider == Provider::Opencode && text(&value["content"]).is_empty();
+        let empty_content = opencode_assistant && !has_joined_text(&value["content"]);
         for (position, part) in parts.iter().enumerate() {
             if let Some(form) = selected_form(record.provider, part) {
-                let node = select_part(&mut body, format!("/content/{position}"), part, form);
-                if !empty_content {
-                    push_selected(&mut body, node, part, form);
-                }
+                select_part(&mut body, format!("/content/{position}"), part, form);
             } else {
                 body.ordinary();
-                if !empty_content
-                    && let Some(text) = part
-                        .get("text")
-                        .or_else(|| part.get("thinking"))
-                        .and_then(Value::as_str)
-                {
-                    body.push(text, None);
+                if !empty_content && let Some(text) = part_text(part) {
+                    body.push(text);
                 }
             }
         }
-        if record.provider == Provider::Opencode {
+        if opencode_assistant {
             let mut errors = Vec::new();
             strings(&value["error"], &mut errors);
             for error in errors.into_iter().filter(|text| !text.is_empty()) {
                 body.ordinary();
-                body.push(error, None);
+                body.push(error);
             }
         }
     } else {
+        record.text = ordinary_message_text(record.provider, value);
         return Ok(());
     }
     body.finish(record)
@@ -862,7 +833,7 @@ fn opencode_part(
         let tool = value["tool"].as_str().unwrap_or("tool");
         record.text = format!("{tool} {}", arguments(args));
         record.files = file_paths(tool, args);
-    } else {
+    } else if kind != EventType::Message {
         record.text = text(&value["text"]);
         if kind == EventType::Compaction && record.text.is_empty() {
             record.text = text(&value["summary"]);
@@ -994,30 +965,22 @@ fn opencode_v2_message(
             )?;
         }
         "user" | "system" | "synthetic" | "skill" => {
-            emit(
-                "",
-                EventType::Message,
-                text(&value["text"]),
-                value,
-                Vec::new(),
-            )?;
+            emit("", EventType::Message, String::new(), value, Vec::new())?;
         }
         "assistant" => {
-            let visible = text(&value["content"]);
-            let mut body = vec![visible.as_str()];
-            strings(&value["error"], &mut body);
-            let body = body
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
             let tools = value["content"]
                 .as_array()
                 .is_some_and(|parts| parts.iter().any(|part| part["type"] == "tool"));
             if !tools {
-                return emit("", EventType::Message, body, value, Vec::new());
+                return emit("", EventType::Message, String::new(), value, Vec::new());
             }
-            emit("", EventType::Message, body, value.clone(), Vec::new())?;
+            emit(
+                "",
+                EventType::Message,
+                String::new(),
+                value.clone(),
+                Vec::new(),
+            )?;
             let content = value.as_object_mut().unwrap().remove("content");
             let Some(Value::Array(parts)) = content else {
                 unreachable!("assistant tool content is an array")
@@ -1509,26 +1472,12 @@ fn jsonl(
             .and_then(|envelope| envelope.remove(message_field.unwrap()))
             .unwrap_or(Value::Null);
         let message_kind = message["type"].as_str().unwrap_or("");
-        if copilot_reasoning {
+        if copilot_reasoning || provider == Provider::Codex && message_kind == "reasoning" {
             emit(
                 base,
                 "message",
                 EventType::Message,
-                text(&message["content"]),
-                message,
-                Vec::new(),
-            )?;
-        } else if provider == Provider::Codex && message_kind == "reasoning" {
-            let body = [text(&message["summary"]), text(&message["content"])]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-            emit(
-                base,
-                "message",
-                EventType::Message,
-                body,
+                String::new(),
                 message,
                 Vec::new(),
             )?;
@@ -1585,11 +1534,11 @@ fn jsonl(
             )?;
         } else {
             let content = &message["content"];
-            let body = text(content);
             // Empty visible messages still mark turn boundaries. A tool-only
             // content array is not an empty user message (Claude uses the user
             // role for tool results), so it must not interrupt pairing.
-            let visible = content.is_string()
+            let visible = copilot_message
+                || content.is_string()
                 || content.as_array().is_some_and(|parts| {
                     parts.is_empty()
                         || parts.iter().any(|part| {
@@ -1598,11 +1547,8 @@ fn jsonl(
                                 Some("toolCall" | "tool_use" | "tool_result")
                             )
                         })
-                });
-            let marked = content
-                .as_array()
-                .is_some_and(|parts| parts.iter().any(|part| selected_part(provider, part)));
-            let visible = !body.is_empty() || visible || marked || copilot_message;
+                })
+                || has_joined_text(content);
             let tools = content.as_array().is_some_and(|parts| {
                 parts.iter().any(|part| {
                     matches!(
@@ -1617,7 +1563,7 @@ fn jsonl(
                         base,
                         "message",
                         EventType::Message,
-                        body,
+                        String::new(),
                         message,
                         Vec::new(),
                     )?;
@@ -1629,7 +1575,7 @@ fn jsonl(
                     base.clone(),
                     "message",
                     EventType::Message,
-                    body,
+                    String::new(),
                     message.clone(),
                     Vec::new(),
                 )?;

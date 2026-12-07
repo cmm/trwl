@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::record::{NativeEventKind, Provider, Record};
 
-/// Byte ranges are recorded by the compositor, including empty text parts.
+/// Byte ranges in older records distinguish ordinary and selected text parts.
 /// Native node paths belong only to supported content containers, never tool data.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SourceSpans {
@@ -123,6 +123,7 @@ struct SourceSpan {
 #[derive(Default)]
 pub struct Body {
     text: String,
+    has_text_part: bool,
     source: SourceSpans,
 }
 
@@ -131,33 +132,27 @@ impl Body {
         self.source.ordinary = true;
     }
 
-    pub fn select(&mut self, selection: Selection) -> usize {
+    pub fn select(&mut self, selection: Selection) {
         self.source.selections.push(selection);
-        self.source.selections.len() - 1
     }
 
     pub fn collection(&mut self, collection: BlockCollection) {
         self.source.collections.push(collection);
     }
 
-    pub fn push(&mut self, text: &str, node: Option<usize>) {
-        if !self.source.spans.is_empty() {
+    pub fn push(&mut self, text: &str) {
+        if self.has_text_part {
             self.text.push('\n');
         }
-        let start = self.text.len();
         self.text.push_str(text);
-        self.source.spans.push(SourceSpan {
-            range: start..self.text.len(),
-            node,
-        });
+        self.has_text_part = true;
     }
 
     pub fn finish(self, record: &mut Record) -> Result<()> {
-        record.text = self.text;
         self.source.validate(record)?;
-        record.text = self.source.project_text(&record.text)?;
         self.source
             .remove_selected(&mut record.structured_content)?;
+        record.text = self.text;
         // Keep event visibility and collection provenance, but no selected text
         // or native payload may reach the import spool or persistent index.
         record.source_spans = Some(SourceSpans {
@@ -419,21 +414,19 @@ mod tests {
         });
         let mut body = Body::default();
         body.ordinary();
-        body.push("apples", None);
-        let member = body.select(Selection {
+        body.push("apples");
+        body.select(Selection {
             target: Target::Node("/member~1key".into()),
             opaque: vec![Opaque::Value {
                 pointer: "/member~1key/data".into(),
                 kind: OpaqueKind::Data,
             }],
         });
-        body.push("apples", Some(member));
-        let removed = body.select(Selection {
+        body.select(Selection {
             target: Target::Node("/items/0".into()),
             opaque: Vec::new(),
         });
-        body.push("apples", Some(removed));
-        let group = body.select(Selection {
+        body.select(Selection {
             target: Target::Fields {
                 object: "/items/1".into(),
                 members: vec!["sidecar".into(), "opaque".into()],
@@ -443,10 +436,29 @@ mod tests {
                 kind: OpaqueKind::Data,
             }],
         });
-        body.push("apples", Some(group));
         let mut original = record.clone();
-        original.text = body.text.clone();
-        original.source_spans = Some(body.source.clone());
+        original.text = "apples\napples\napples\napples".into();
+        original.source_spans = Some(SourceSpans {
+            spans: vec![
+                SourceSpan {
+                    range: 0..6,
+                    node: None,
+                },
+                SourceSpan {
+                    range: 7..13,
+                    node: Some(0),
+                },
+                SourceSpan {
+                    range: 14..20,
+                    node: Some(1),
+                },
+                SourceSpan {
+                    range: 21..27,
+                    node: Some(2),
+                },
+            ],
+            ..body.source.clone()
+        });
         body.finish(&mut record).unwrap();
         // The persisted record and projections of pre-redaction records must
         // preserve identical siblings, including escaped keys and array order.
