@@ -769,6 +769,11 @@ impl SegmentWinners {
     }
 }
 
+pub(crate) enum SelectionUse {
+    List,
+    Search(crate::query::DateBounds),
+}
+
 impl ReadIndex {
     /// Identify this reader's conversation inputs and result metadata.
     pub fn version(&self) -> ConversationRevision {
@@ -884,7 +889,7 @@ impl ReadIndex {
     pub fn selection(
         &self,
         filters: &Filters,
-        exclude_current: bool,
+        selection_use: SelectionUse,
         workspace: &workspace::Selection,
     ) -> Result<Box<dyn Query>> {
         let f = self.fields;
@@ -947,13 +952,19 @@ impl ReadIndex {
                 }
             }
         }
-        if filters.since.is_some() || filters.until.is_some() {
+        let exclude_current = matches!(selection_use, SelectionUse::Search(_));
+        let dates = match selection_use {
+            SelectionUse::Search(dates) => dates,
+            SelectionUse::List => crate::query::date_bounds(filters)?,
+        };
+        if dates.since.is_some() || dates.before.is_some() {
             use std::ops::Bound;
-            let (since, until) = crate::query::date_bounds(filters)?;
-            let lower = since
+            let lower = dates
+                .since
                 .map(|s| Bound::Included(Term::from_field_text(f.timestamp, &s)))
                 .unwrap_or(Bound::Unbounded);
-            let upper = until
+            let upper = dates
+                .before
                 .map(|s| Bound::Excluded(Term::from_field_text(f.timestamp, &s)))
                 .unwrap_or(Bound::Unbounded);
             clauses.push((Occur::Must, Box::new(RangeQuery::new(lower, upper))));
@@ -1103,7 +1114,7 @@ impl ReadIndex {
         request: PageRequest<'_>,
         workspace: &workspace::Selection,
     ) -> Result<Page> {
-        let mut selection = self.selection(filters, false, workspace)?;
+        let mut selection = self.selection(filters, SelectionUse::List, workspace)?;
         if !sessions
             && let Some((id, address)) = request.resolve(|id| {
                 let selected_cursor = BooleanQuery::new(vec![
@@ -2717,7 +2728,11 @@ pub(crate) mod tests {
         input(&path, &text);
         let index = import(&config, Provider::Codex, &path);
         let selection = index
-            .selection(&Filters::default(), false, &workspace::Selection::All)
+            .selection(
+                &Filters::default(),
+                SelectionUse::List,
+                &workspace::Selection::All,
+            )
             .unwrap();
         let hits = index
             .lexical(&["needle".into()], LexicalMode::Events(1), &*selection)
@@ -2750,7 +2765,7 @@ pub(crate) mod tests {
                     provider: vec![Provider::Pi],
                     ..Default::default()
                 },
-                false,
+                SelectionUse::List,
                 &workspace::Selection::All,
             )
             .unwrap();
@@ -2864,7 +2879,11 @@ pub(crate) mod tests {
         let index = ReadIndex::open(&config.directories.data).unwrap().unwrap();
         index.record_decodes.set(0);
         let selection = index
-            .selection(&Filters::default(), false, &workspace::Selection::All)
+            .selection(
+                &Filters::default(),
+                SelectionUse::List,
+                &workspace::Selection::All,
+            )
             .unwrap();
         let hits = index
             .lexical(
@@ -3307,7 +3326,11 @@ pub(crate) mod tests {
         );
         let index = import(&config, Provider::Codex, &path);
         let selection = index
-            .selection(&Filters::default(), false, &workspace::Selection::All)
+            .selection(
+                &Filters::default(),
+                SelectionUse::List,
+                &workspace::Selection::All,
+            )
             .unwrap();
         let hits = |query: &str| {
             index
@@ -3367,7 +3390,7 @@ pub(crate) mod tests {
                 ..Default::default()
             };
             let selection = index
-                .selection(&filters, false, &workspace::Selection::All)
+                .selection(&filters, SelectionUse::List, &workspace::Selection::All)
                 .unwrap();
             index.summary_decodes.set(0);
             let limited = index
@@ -3391,7 +3414,11 @@ pub(crate) mod tests {
             assert_eq!(index.record_decodes.get(), 0);
         }
         let selection = index
-            .selection(&Filters::default(), false, &workspace::Selection::All)
+            .selection(
+                &Filters::default(),
+                SelectionUse::List,
+                &workspace::Selection::All,
+            )
             .unwrap();
         assert!(
             index
@@ -3405,7 +3432,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let selection = index
-            .selection(&filters, false, &workspace::Selection::All)
+            .selection(&filters, SelectionUse::List, &workspace::Selection::All)
             .unwrap();
         let last = index
             .lexical(&terms[..1], LexicalMode::Events(1), &*selection)
@@ -3461,6 +3488,7 @@ pub(crate) mod tests {
                 },
             },
             Some(&index),
+            crate::query::DateBounds::default(),
         )
         .unwrap();
         assert!(result.retrieval.effective_mode == Backend::Lexical);
@@ -3703,7 +3731,11 @@ pub(crate) mod tests {
                     &["needle".into()],
                     LexicalMode::All,
                     &*index
-                        .selection(&Filters::default(), false, &workspace::Selection::All)
+                        .selection(
+                            &Filters::default(),
+                            SelectionUse::List,
+                            &workspace::Selection::All,
+                        )
                         .unwrap(),
                 )
                 .unwrap();
@@ -3719,7 +3751,7 @@ pub(crate) mod tests {
                     let selected = index
                         .selected_ids(
                             &*index
-                                .selection(&filters, false, &workspace::Selection::All)
+                                .selection(&filters, SelectionUse::List, &workspace::Selection::All)
                                 .unwrap(),
                         )
                         .unwrap();

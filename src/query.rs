@@ -59,30 +59,37 @@ pub(crate) fn bound(value: &str, until: bool) -> Result<String> {
     }
 }
 
-pub(crate) fn date_bounds(filters: &Filters) -> Result<(Option<String>, Option<String>)> {
-    Ok((
-        filters
+#[derive(Default)]
+pub(crate) struct DateBounds {
+    pub since: Option<String>,
+    pub before: Option<String>,
+}
+
+pub(crate) fn date_bounds(filters: &Filters) -> Result<DateBounds> {
+    Ok(DateBounds {
+        since: filters
             .since
             .as_deref()
             .map(|s| bound(s, false))
             .transpose()?,
-        filters
+        before: filters
             .until
             .as_deref()
             .map(|s| bound(s, true))
             .transpose()?,
-    ))
+    })
 }
 
-pub fn search(config: &Config, args: &Search) -> Result<SearchReport> {
+pub fn search(config: &Config, args: &Search, dates: DateBounds) -> Result<SearchReport> {
     let index = ReadIndex::open(&config.directories.data)?;
-    search_index(config, args, index.as_ref())
+    search_index(config, args, index.as_ref(), dates)
 }
 
 pub(crate) fn search_index(
     config: &Config,
     args: &Search,
     index: Option<&ReadIndex>,
+    dates: DateBounds,
 ) -> Result<SearchReport> {
     let Some(index) = index else {
         if args.backend == Backend::Semantic {
@@ -103,7 +110,11 @@ pub(crate) fn search_index(
         .collect();
     let workspace =
         workspace::Selection::resolve(&args.filters.workspace, || index.workspace_roots())?;
-    let selection = index.selection(&args.filters, true, &workspace)?;
+    let selection = index.selection(
+        &args.filters,
+        store::SelectionUse::Search(dates),
+        &workspace,
+    )?;
     let mut mode = Backend::Lexical;
     let mut status = State::Disabled;
     let mut reason = None;
@@ -547,7 +558,7 @@ mod tests {
         let selected = index
             .selected_ids(
                 &*index
-                    .selection(&day, false, &workspace::Selection::All)
+                    .selection(&day, store::SelectionUse::List, &workspace::Selection::All)
                     .unwrap(),
             )
             .unwrap();
@@ -557,7 +568,11 @@ mod tests {
         let selected = index
             .selected_ids(
                 &*index
-                    .selection(&exact, false, &workspace::Selection::All)
+                    .selection(
+                        &exact,
+                        store::SelectionUse::List,
+                        &workspace::Selection::All,
+                    )
                     .unwrap(),
             )
             .unwrap();
@@ -586,7 +601,11 @@ mod tests {
             !index
                 .selected_ids(
                     &*index
-                        .selection(&filters, false, &workspace::Selection::All)
+                        .selection(
+                            &filters,
+                            store::SelectionUse::List,
+                            &workspace::Selection::All,
+                        )
                         .unwrap(),
                 )
                 .unwrap()
@@ -659,7 +678,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let grouped = search(&config, &args).unwrap();
+        let grouped = search(&config, &args, date_bounds(&args.filters).unwrap()).unwrap();
         assert_eq!(
             grouped
                 .results
@@ -669,7 +688,7 @@ mod tests {
             ["root", "other", "child"]
         );
         args.events = true;
-        let events = search(&config, &args).unwrap();
+        let events = search(&config, &args, date_bounds(&args.filters).unwrap()).unwrap();
         assert_eq!(
             events
                 .results

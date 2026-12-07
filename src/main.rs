@@ -475,6 +475,7 @@ fn dispatch(cli: &Cli, directories: &Directories) -> Result<Report> {
             )?))
         }
         Command::Search(args) => {
+            let dates = query::date_bounds(&args.filters)?;
             if args.refresh == Refresh::Wait {
                 let report = store::update(&config, &config.sources()?, false)?;
                 if !report.completed() {
@@ -483,7 +484,7 @@ fn dispatch(cli: &Cli, directories: &Directories) -> Result<Report> {
             } else if args.refresh == Refresh::Background {
                 start_daemon(&config)?;
             }
-            Ok(Report::Search(query::search(&config, args)?))
+            Ok(Report::Search(query::search(&config, args, dates)?))
         }
         Command::Show { kind, id, window } => query::show(root, *kind, id, *window),
         Command::Locate { kind, id } => Ok(Report::Location(query::locate(&query::resolve(
