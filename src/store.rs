@@ -2016,7 +2016,7 @@ fn update_with_parser(
     }
     let path = config.directories.data.join("index");
     match update_index(config, sources, &path, full, &mut parse, &guard) {
-        Err(error) if config.rebuild_incompatible() && incompatible(&error) => {
+        Err(error) if config.settings().rebuild_incompatible && incompatible(&error) => {
             rebuild::replace(config, sources, &path, &mut parse, &guard)
         }
         result => result,

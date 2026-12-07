@@ -99,7 +99,7 @@ impl<'a> DaemonStartup<'a> {
         // Do not interrupt a current daemon while it is rebuilding that index.
         let current = fs::read_to_string(self.directories.data.join(DAEMON_LOCK))
             .is_ok_and(|version| version == env!("CARGO_PKG_VERSION"));
-        if !config.rebuild_incompatible()
+        if !config.settings().rebuild_incompatible
             || current
             || !store::ReadIndex::open(&self.directories.data)
                 .err()
@@ -274,7 +274,7 @@ fn update_iteration(config: &Config) -> Result<Option<store::ConversationRevisio
     if !report.completed() {
         eprintln!("{}", serde_json::to_string(&report)?);
     }
-    if config.semantic() {
+    if config.settings().semantic_enabled {
         return store::semantic_version(&config.directories.data);
     }
     Ok(None)
@@ -312,18 +312,78 @@ struct EmbeddingJob {
     thread: thread::JoinHandle<(semantic::Planner, Result<()>)>,
 }
 
-enum ScheduleDecision {
-    AlreadyRunning,
-    WaitingForRetry,
-    AlreadyCurrent,
-    SelectionFailed,
-    Start(Launch),
+enum FillObservation {
+    NoMatchingCompletion(Launch),
+    MatchingCompletion { launch: Launch, covered: bool },
+}
+
+impl FillObservation {
+    fn read(
+        config: &Config,
+        history: &store::ConversationRevision,
+        completed: Option<&str>,
+    ) -> Result<Self> {
+        let selection = semantic::Planner::selection_key(config)?;
+        let launch = Launch {
+            state: record::digest(&[history.as_str(), config.revision(), selection.as_str()]),
+            configuration: config.revision().into(),
+        };
+        if completed == Some(&launch.state) {
+            let covered = semantic::Planner::covered(config, &selection, history)?;
+            Ok(Self::MatchingCompletion { launch, covered })
+        } else {
+            Ok(Self::NoMatchingCompletion(launch))
+        }
+    }
+
+    fn pending(self) -> Option<Launch> {
+        match self {
+            Self::MatchingCompletion { covered: true, .. } => None,
+            Self::MatchingCompletion {
+                launch,
+                covered: false,
+            }
+            | Self::NoMatchingCompletion(launch) => Some(launch),
+        }
+    }
+}
+
+struct RetryBackoff {
+    configuration: String,
+    delay: Duration,
+}
+
+impl RetryBackoff {
+    fn after(previous: Option<&Failure>, configuration: String) -> Self {
+        let delay = match previous {
+            Some(failure) if failure.backoff.configuration == configuration => {
+                (failure.backoff.delay * 2).min(EMBEDDING_RETRY_CAP)
+            }
+            _ => Duration::from_secs(2),
+        };
+        Self {
+            configuration,
+            delay,
+        }
+    }
+
+    fn starting_at(self, now: Instant) -> Failure {
+        Failure {
+            retry_at: now + self.delay,
+            backoff: self,
+        }
+    }
 }
 
 struct Failure {
-    configuration: String,
-    count: u32,
+    backoff: RetryBackoff,
     retry_at: Instant,
+}
+
+impl Failure {
+    fn waiting(&self, configuration: &str, now: Instant) -> bool {
+        self.backoff.configuration == configuration && now < self.retry_at
+    }
 }
 
 impl EmbeddingUpdater {
@@ -359,72 +419,37 @@ impl EmbeddingUpdater {
     }
 
     fn record_failure(&mut self, configuration: String, error: &str) {
-        let count = match &self.failure {
-            Some(failure) if failure.configuration == configuration => failure.count + 1,
-            _ => 1,
-        };
-        let delay = EMBEDDING_RETRY_CAP.min(Duration::from_secs(1 << count.min(16)));
-        eprintln!("background embedding: {error}; retrying in {delay:?}");
-        self.failure = Some(Failure {
-            configuration,
-            count,
-            retry_at: Instant::now() + delay,
-        });
-    }
-
-    fn scheduling_decision(
-        &mut self,
-        config: &Config,
-        semantic_version: &store::ConversationRevision,
-    ) -> ScheduleDecision {
-        if matches!(self.work, EmbeddingWork::Running(_)) {
-            return ScheduleDecision::AlreadyRunning;
-        }
-        let configuration = record::digest(&[&config.document.to_string()]);
-        if self.failure.as_ref().is_some_and(|failure| {
-            failure.configuration == configuration && Instant::now() < failure.retry_at
-        }) {
-            return ScheduleDecision::WaitingForRetry;
-        }
-        let selection = match semantic::Planner::selection_key(config) {
-            Ok(selection) => selection,
-            Err(error) => {
-                self.record_failure(configuration, &format!("{error:#}"));
-                return ScheduleDecision::SelectionFailed;
-            }
-        };
-        let state = record::digest(&[
-            semantic_version.as_str(),
-            &configuration,
-            selection.as_str(),
-        ]);
-        if self.completed.as_ref() == Some(&state) {
-            match semantic::Planner::covered(config, &selection, semantic_version) {
-                Ok(true) => return ScheduleDecision::AlreadyCurrent,
-                Ok(false) => {}
-                Err(error) => {
-                    self.record_failure(configuration, &format!("{error:#}"));
-                    return ScheduleDecision::SelectionFailed;
-                }
-            }
-        }
-        ScheduleDecision::Start(Launch {
-            state,
-            configuration,
-        })
+        let backoff = RetryBackoff::after(self.failure.as_ref(), configuration);
+        eprintln!(
+            "background embedding: {error}; retrying in {:?}",
+            backoff.delay
+        );
+        self.failure = Some(backoff.starting_at(Instant::now()));
     }
 
     fn schedule(mut self, config: &Config, semantic_version: &store::ConversationRevision) -> Self {
-        let launch = match self.scheduling_decision(config, semantic_version) {
-            ScheduleDecision::Start(launch) => launch,
-            ScheduleDecision::AlreadyRunning
-            | ScheduleDecision::WaitingForRetry
-            | ScheduleDecision::AlreadyCurrent
-            | ScheduleDecision::SelectionFailed => return self,
+        let EmbeddingWork::Idle(planner) = &mut self.work else {
+            return self;
         };
-        let EmbeddingWork::Idle(mut planner) = self.work else {
-            unreachable!("a running job cannot schedule another fill");
+        if self
+            .failure
+            .as_ref()
+            .is_some_and(|failure| failure.waiting(config.revision(), Instant::now()))
+        {
+            return self;
+        }
+        let observation =
+            match FillObservation::read(config, semantic_version, self.completed.as_deref()) {
+                Ok(observation) => observation,
+                Err(error) => {
+                    self.record_failure(config.revision().to_owned(), &format!("{error:#}"));
+                    return self;
+                }
+            };
+        let Some(launch) = observation.pending() else {
+            return self;
         };
+        let mut planner = std::mem::take(planner);
         let worker_config = config.clone();
         // Remember the state this worker started with. A conversation change or
         // configuration edit schedules another fill after it finishes.
@@ -592,7 +617,7 @@ fn dispatch(cli: &Cli, directories: &Directories) -> Result<Report> {
                 }
             }
             Ok(Report::Mode {
-                mode: Config::load(directories)?.mode(),
+                mode: Config::load(directories)?.settings().indexing_mode,
             })
         }
         Command::Daemon { command } => match command {
@@ -636,7 +661,7 @@ fn dispatch(cli: &Cli, directories: &Directories) -> Result<Report> {
                 && matches!(&semantic, Status::Available(status) if matches!(status.state, State::Ready | State::Disabled));
             Ok(Report::Status(OverallStatus {
                 directories: directories.clone(),
-                indexing_mode: config.mode(),
+                indexing_mode: config.settings().indexing_mode,
                 daemon: Running {
                     running: daemon_running(root)?,
                 },
@@ -696,14 +721,20 @@ fn main() {
 mod updater_tests {
     use super::*;
 
+    use crate::test_support::embedding_config;
+
     fn configuration() -> (tempfile::TempDir, Config) {
         let directory = tempfile::tempdir().unwrap();
-        let mut config = Config::load(&Directories::isolated(directory.path())).unwrap();
-        config.document =
-            "[search]\nsemantic = true\n[semantic]\nexecutor = 'http://127.0.0.1:1'\nmodel = 'test'\n"
-                .parse()
-                .unwrap();
+        let config = embedding_config(
+            &Directories::isolated(directory.path()),
+            "http://127.0.0.1:1",
+            "test",
+        );
         (directory, config)
+    }
+
+    fn revision(value: &str) -> store::ConversationRevision {
+        store::ConversationRevision::from_storage(value.into())
     }
 
     fn wait_for_job(updater: &EmbeddingUpdater) {
@@ -718,66 +749,78 @@ mod updater_tests {
     }
 
     #[test]
-    fn selection_failure_backoff_tracks_the_complete_configuration() {
-        let (_directory, mut config) = configuration();
-        config.document["semantic"]["executor"] = value("invalid");
-        let mut updater = EmbeddingUpdater::default().schedule(
-            &config,
-            &crate::store::ConversationRevision::from_storage("input-1".into()),
+    fn only_a_matching_covered_completion_suppresses_launch() {
+        let launch = || Launch {
+            state: "current".into(),
+            configuration: "config".into(),
+        };
+        assert!(
+            FillObservation::NoMatchingCompletion(launch())
+                .pending()
+                .is_some()
         );
+        for covered in [true, false] {
+            let observation = FillObservation::MatchingCompletion {
+                launch: launch(),
+                covered,
+            };
+            assert_eq!(observation.pending().is_none(), covered);
+        }
+    }
+
+    #[test]
+    fn retry_deadlines_double_to_the_cap_and_reset_on_edit() {
+        let now = Instant::now();
+        let mut previous = None;
+        for seconds in [2, 4, 8, 16, 32, 64, 128, 256, 300, 300] {
+            let retry = RetryBackoff::after(previous.as_ref(), "original".into()).starting_at(now);
+            assert_eq!(retry.retry_at, now + Duration::from_secs(seconds));
+            assert!(retry.waiting("original", retry.retry_at - Duration::from_millis(1)));
+            assert!(!retry.waiting("original", retry.retry_at));
+            assert!(!retry.waiting("edited", now));
+            previous = Some(retry);
+        }
+        let retry = RetryBackoff::after(previous.as_ref(), "edited".into()).starting_at(now);
+        assert_eq!(retry.retry_at, now + Duration::from_secs(2));
+    }
+
+    #[test]
+    fn selection_failure_backoff_tracks_the_complete_configuration() {
+        let (_directory, valid) = configuration();
+        let config = embedding_config(&valid.directories, "invalid", "test");
+        let mut updater = EmbeddingUpdater::default().schedule(&config, &revision("input-1"));
         assert!(matches!(updater.work, EmbeddingWork::Idle(_)));
         let failure = updater.failure.as_ref().unwrap();
-        assert_eq!(failure.count, 1);
+        assert_eq!(failure.backoff.delay, Duration::from_secs(2));
         let retry_at = failure.retry_at;
-        let failed_configuration = failure.configuration.clone();
+        let failed_configuration = failure.backoff.configuration.clone();
 
-        updater = updater.schedule(
-            &config,
-            &crate::store::ConversationRevision::from_storage("input-2".into()),
-        );
+        let input = revision("input-2");
+        updater = updater.schedule(&config, &input);
         assert_eq!(updater.failure.as_ref().unwrap().retry_at, retry_at);
-        assert!(matches!(
-            updater.scheduling_decision(
-                &config,
-                &crate::store::ConversationRevision::from_storage("input-2".into())
-            ),
-            ScheduleDecision::WaitingForRetry
-        ));
+        assert!(matches!(updater.work, EmbeddingWork::Idle(_)));
         updater.failure.as_mut().unwrap().retry_at = Instant::now();
-        updater = updater.schedule(
-            &config,
-            &crate::store::ConversationRevision::from_storage("input-2".into()),
-        );
-        assert_eq!(updater.failure.as_ref().unwrap().count, 2);
-
-        let mut valid = config.clone();
-        valid.document["semantic"]["executor"] = value("http://127.0.0.1:1");
-        assert!(matches!(
-            updater.scheduling_decision(
-                &valid,
-                &crate::store::ConversationRevision::from_storage("input-2".into())
-            ),
-            ScheduleDecision::Start(_)
-        ));
-        assert_eq!(updater.failure.as_ref().unwrap().count, 2);
-        assert!(matches!(
-            updater.scheduling_decision(
-                &config,
-                &crate::store::ConversationRevision::from_storage("input-2".into())
-            ),
-            ScheduleDecision::WaitingForRetry
-        ));
-
-        config.document = format!("{}\n# configuration edit\n", config.document)
-            .parse()
-            .unwrap();
-        updater = updater.schedule(
-            &config,
-            &crate::store::ConversationRevision::from_storage("input-2".into()),
-        );
+        updater = updater.schedule(&config, &input);
         let failure = updater.failure.as_ref().unwrap();
-        assert_ne!(failure.configuration, failed_configuration);
-        assert_eq!(failure.count, 1);
+        assert_eq!(failure.backoff.delay, Duration::from_secs(4));
+        assert!(!failure.waiting(valid.revision(), Instant::now()));
+        assert!(
+            FillObservation::read(&valid, &input, None)
+                .unwrap()
+                .pending()
+                .is_some()
+        );
+        assert!(failure.waiting(config.revision(), Instant::now()));
+
+        let changed = Config::edit(&config.directories, |doc| {
+            doc.set_trailing("\n# configuration edit\n");
+            Ok(())
+        })
+        .unwrap();
+        updater = updater.schedule(&changed, &input);
+        let failure = updater.failure.as_ref().unwrap();
+        assert_ne!(failure.backoff.configuration, failed_configuration);
+        assert_eq!(failure.backoff.delay, Duration::from_secs(2));
         assert!(matches!(updater.work, EmbeddingWork::Idle(_)));
     }
 
@@ -795,65 +838,49 @@ mod updater_tests {
             panic!("expected a running job");
         };
         let launch_state = job.launch.state.clone();
-        let mut changed = config.clone();
-        changed.document["semantic"]["executor"] = value("invalid");
-
-        updater = updater.collect();
-        assert!(matches!(
-            updater.scheduling_decision(
-                &changed,
-                &crate::store::ConversationRevision::from_storage("new-input".into())
-            ),
-            ScheduleDecision::AlreadyRunning
-        ));
-        assert_eq!(updater.failure.as_ref().unwrap().count, 1);
+        let changed = embedding_config(&config.directories, "invalid", "test");
+        let next = revision("new-input");
+        updater = updater.collect().schedule(&changed, &next);
+        assert!(
+            matches!(&updater.work, EmbeddingWork::Running(job) if job.launch.state == launch_state)
+        );
+        assert_eq!(
+            updater.failure.as_ref().unwrap().backoff.delay,
+            Duration::from_secs(2)
+        );
         drop(lock);
         wait_for_job(&updater);
-        assert!(matches!(
-            updater.scheduling_decision(
-                &changed,
-                &crate::store::ConversationRevision::from_storage("new-input".into())
-            ),
-            ScheduleDecision::AlreadyRunning
-        ));
+        updater = updater.schedule(&changed, &next);
+        assert!(
+            matches!(&updater.work, EmbeddingWork::Running(job) if job.launch.state == launch_state)
+        );
         updater = updater.collect();
         assert_eq!(updater.completed.as_ref(), Some(&launch_state));
         assert!(updater.failure.is_none());
-        assert!(matches!(
-            updater.scheduling_decision(
-                &config,
-                &crate::store::ConversationRevision::from_storage("launch-input".into())
-            ),
-            ScheduleDecision::Start(_)
-        ));
-        assert!(matches!(
-            updater.scheduling_decision(
-                &config,
-                &crate::store::ConversationRevision::from_storage("new-input".into())
-            ),
-            ScheduleDecision::Start(_)
-        ));
-        assert!(matches!(
-            updater.scheduling_decision(
-                &changed,
-                &crate::store::ConversationRevision::from_storage("new-input".into())
-            ),
-            ScheduleDecision::SelectionFailed
-        ));
-        assert!(matches!(
-            updater.scheduling_decision(
-                &config,
-                &crate::store::ConversationRevision::from_storage("launch-input".into())
-            ),
-            ScheduleDecision::Start(_)
-        ));
+        for input in [revision("launch-input"), next.clone()] {
+            assert!(
+                FillObservation::read(&config, &input, updater.completed.as_deref())
+                    .unwrap()
+                    .pending()
+                    .is_some()
+            );
+        }
+        updater = updater.schedule(&changed, &next);
+        assert!(matches!(updater.work, EmbeddingWork::Idle(_)));
+        assert!(
+            !updater
+                .failure
+                .as_ref()
+                .unwrap()
+                .waiting(config.revision(), Instant::now())
+        );
         assert!(updater.failure.is_some());
     }
 
     #[test]
     fn failed_and_panicked_jobs_retry_the_saved_configuration() {
         let (_directory, config) = configuration();
-        let configuration = record::digest(&[&config.document.to_string()]);
+        let configuration = config.revision().to_owned();
         for panics in [false, true] {
             let mut updater = EmbeddingUpdater {
                 work: EmbeddingWork::Running(EmbeddingJob {
@@ -877,37 +904,35 @@ mod updater_tests {
             updater = updater.collect();
             assert_eq!(updater.completed.as_deref(), Some("prior success"));
             let failure = updater.failure.as_ref().unwrap();
-            assert_eq!(failure.configuration, configuration);
-            assert_eq!(failure.count, 1);
+            assert_eq!(failure.backoff.configuration, configuration);
+            assert_eq!(failure.backoff.delay, Duration::from_secs(2));
             assert!(failure.retry_at >= collected_at + Duration::from_secs(2));
-            assert!(matches!(
-                updater.scheduling_decision(
-                    &config,
-                    &crate::store::ConversationRevision::from_storage("retry-input".into())
-                ),
-                ScheduleDecision::WaitingForRetry
-            ));
-            let mut changed = config.clone();
-            changed.document["semantic"]["model"] = value("other-model");
+            updater = updater.schedule(&config, &revision("retry-input"));
+            assert!(matches!(updater.work, EmbeddingWork::Idle(_)));
+            let changed =
+                embedding_config(&config.directories, "http://127.0.0.1:1", "other-model");
             updater = updater.schedule(
                 &changed,
                 &crate::store::ConversationRevision::from_storage("retry-input".into()),
             );
             assert_eq!(updater.completed.as_deref(), Some("prior success"));
             assert_eq!(
-                updater.failure.as_ref().unwrap().configuration,
+                updater.failure.as_ref().unwrap().backoff.configuration,
                 configuration
             );
             wait_for_job(&updater);
             updater = updater.collect();
             assert!(updater.failure.is_none());
-            assert!(matches!(
-                updater.scheduling_decision(
+            assert!(
+                FillObservation::read(
                     &changed,
-                    &crate::store::ConversationRevision::from_storage("retry-input".into())
-                ),
-                ScheduleDecision::Start(_)
-            ));
+                    &revision("retry-input"),
+                    updater.completed.as_deref()
+                )
+                .unwrap()
+                .pending()
+                .is_some()
+            );
         }
     }
 }

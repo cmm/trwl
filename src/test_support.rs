@@ -6,6 +6,20 @@ use crate::{
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+pub fn embedding_config(
+    directories: &crate::directories::Directories,
+    executor: &str,
+    model: &str,
+) -> Config {
+    Config::edit(directories, |doc| {
+        doc["search"]["semantic"] = toml_edit::value(true);
+        doc["semantic"]["executor"] = toml_edit::value(executor);
+        doc["semantic"]["model"] = toml_edit::value(model);
+        Ok(())
+    })
+    .unwrap()
+}
+
 /// A controlled HTTP producer for semantic tests, without model files.
 pub struct EmbeddingServer {
     pub url: String,

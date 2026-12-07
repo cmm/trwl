@@ -7,7 +7,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
 };
-use toml_edit::{DocumentMut, value};
+use toml_edit::{Document, DocumentMut, Table, value};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Source {
@@ -19,67 +19,101 @@ pub struct Source {
 #[derive(Clone)]
 pub struct Config {
     pub directories: crate::directories::Directories,
-    pub document: DocumentMut,
+    settings: Settings,
+    revision: String,
+    configured_sources: Result<Vec<Source>, toml_edit::de::Error>,
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub indexing_mode: IndexMode,
+    pub rebuild_incompatible: bool,
+    pub semantic_enabled: bool,
+    pub embedding_executor: String,
+    pub embedding_model: Option<String>,
+    discover_sources: bool,
+}
+
+impl Settings {
+    fn decode(document: &Table) -> Result<Self> {
+        let item = |table: &str, key: &str| document.get(table)?.get(key);
+        let flag = |table, key, default| {
+            item(table, key).map_or(Ok(default), |v| {
+                v.as_bool()
+                    .with_context(|| format!("{table}.{key} must be a boolean"))
+            })
+        };
+        let mode = item("indexing", "mode").map_or(Ok(IndexMode::Auto), |v| {
+            v.as_str()
+                .context("indexing.mode must be a string")?
+                .parse()
+        })?;
+        let semantic_string = |key| item("semantic", key).and_then(toml_edit::Item::as_str);
+        Ok(Self {
+            indexing_mode: mode,
+            rebuild_incompatible: flag("indexing", "rebuild_incompatible", false)?,
+            discover_sources: flag("sources", "automatic", true)?,
+            semantic_enabled: item("search", "semantic")
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(false),
+            embedding_executor: semantic_string("executor").unwrap_or("builtin").into(),
+            embedding_model: semantic_string("model").map(str::to_owned),
+        })
+    }
+}
+
+fn read_document(path: &Path) -> Result<Document<String>> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    Document::parse(text).with_context(|| format!("parsing {}", path.display()))
 }
 
 impl Config {
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+
     pub fn load(directories: &crate::directories::Directories) -> Result<Self> {
-        let path = directories.config.join("config.toml");
-        let document: DocumentMut = match fs::read_to_string(&path) {
-            Ok(text) => text
-                .parse()
-                .with_context(|| format!("parsing {}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
-            Err(error) => return Err(error.into()),
-        };
-        if let Some(mode) = document.get("indexing").and_then(|table| table.get("mode")) {
-            mode.as_str()
-                .context("indexing.mode must be a string")?
-                .parse::<IndexMode>()?;
+        let document = read_document(&directories.config.join("config.toml"))?;
+        let revision = crate::record::digest(&[document.raw()]);
+        Self::decode(directories, document, revision)
+    }
+
+    fn decode(
+        directories: &crate::directories::Directories,
+        document: impl std::ops::Deref<Target = Table> + Into<toml_edit::de::Deserializer>,
+        revision: String,
+    ) -> Result<Self> {
+        #[derive(Deserialize, Default)]
+        struct Sources {
+            #[serde(default)]
+            roots: Vec<Source>,
         }
-        if let Some(rebuild) = document
-            .get("indexing")
-            .and_then(|table| table.get("rebuild_incompatible"))
-        {
-            rebuild
-                .as_bool()
-                .context("indexing.rebuild_incompatible must be a boolean")?;
+        #[derive(Deserialize)]
+        struct Entries {
+            #[serde(default)]
+            sources: Sources,
         }
+
         Ok(Self {
             directories: directories.clone(),
-            document,
+            settings: Settings::decode(&document)?,
+            revision,
+            // A malformed import source must not disable queries on indexed history.
+            configured_sources: toml_edit::de::from_document::<Entries>(document)
+                .map(|entries| entries.sources.roots),
         })
     }
 
-    pub fn string(&self, table: &str, key: &str) -> Option<&str> {
-        self.document.get(table)?.get(key)?.as_str()
-    }
-
-    pub fn flag(&self, table: &str, key: &str, default: bool) -> bool {
-        self.document
-            .get(table)
-            .and_then(|t| t.get(key))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(default)
-    }
-
     pub fn automatic(&self) -> bool {
-        self.mode() == IndexMode::Auto
-    }
-
-    pub fn rebuild_incompatible(&self) -> bool {
-        self.flag("indexing", "rebuild_incompatible", false)
-    }
-
-    pub fn mode(&self) -> IndexMode {
-        self.string("indexing", "mode")
-            .unwrap_or("auto")
-            .parse()
-            .expect("validated index mode")
-    }
-
-    pub fn semantic(&self) -> bool {
-        self.flag("search", "semantic", false)
+        self.settings.indexing_mode == IndexMode::Auto
     }
 
     pub fn edit(
@@ -87,12 +121,13 @@ impl Config {
         edit: impl FnOnce(&mut DocumentMut) -> Result<()>,
     ) -> Result<Self> {
         let _lock = lock(&directories.config, "config.lock")?;
-        let mut config = Self::load(directories)?;
-        edit(&mut config.document)?;
-        atomic_write(
-            &directories.config.join("config.toml"),
-            config.document.to_string().as_bytes(),
-        )?;
+        let path = directories.config.join("config.toml");
+        let mut document = read_document(&path)?.into_mut();
+        Settings::decode(&document)?;
+        edit(&mut document)?;
+        let text = document.to_string();
+        let config = Self::decode(directories, document, crate::record::digest(&[&text]))?;
+        atomic_write(&path, text.as_bytes())?;
         Ok(config)
     }
 
@@ -127,20 +162,8 @@ impl Config {
         home: impl FnOnce() -> Result<PathBuf>,
         env_path: impl Fn(&str, PathBuf) -> PathBuf,
     ) -> Result<Vec<Source>> {
-        #[derive(Deserialize, Default)]
-        struct Sources {
-            #[serde(default)]
-            roots: Vec<Source>,
-        }
-        #[derive(Deserialize)]
-        struct Entries {
-            #[serde(default)]
-            sources: Sources,
-        }
-        let mut sources = toml_edit::de::from_str::<Entries>(&self.document.to_string())?
-            .sources
-            .roots;
-        if self.flag("sources", "automatic", true) {
+        let mut sources = self.configured_sources.clone()?;
+        if self.settings.discover_sources {
             let home = home()?;
             for (provider, root) in [
                 (

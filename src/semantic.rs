@@ -801,14 +801,12 @@ struct Selection {
 impl Selection {
     fn from_config(config: &Config) -> Result<Self> {
         ensure!(
-            config.semantic(),
+            config.settings().semantic_enabled,
             "semantic retrieval is disabled; run trwl semantic enable"
         );
-        let executor = config
-            .string("semantic", "executor")
-            .unwrap_or("builtin")
-            .to_owned();
-        let model = validate_selection(&executor, config.string("semantic", "model"))?.to_owned();
+        let executor = config.settings().embedding_executor.clone();
+        let model =
+            validate_selection(&executor, config.settings().embedding_model.as_deref())?.to_owned();
         let mut files_hash = String::new();
         let directory = if executor == "builtin" {
             let directory = std::env::var_os("TRWL_SEMANTIC_MODEL_DIR")
@@ -1624,7 +1622,7 @@ fn fill_locked(
 }
 
 pub fn refresh(config: &Config) -> Result<()> {
-    if !config.semantic() {
+    if !config.settings().semantic_enabled {
         return Ok(());
     }
     Planner::default().refresh(config)
@@ -1664,7 +1662,7 @@ impl Planner {
 
 pub fn rebuild(config: &Config) -> Result<()> {
     ensure!(
-        config.semantic(),
+        config.settings().semantic_enabled,
         "semantic retrieval is disabled; run trwl semantic enable"
     );
     refresh_inner(config, true, &mut PlanningTokenizer::default())
@@ -1699,14 +1697,13 @@ fn refresh_inner(config: &Config, rebuild: bool, tokenizer: &mut PlanningTokeniz
 pub fn status(config: &Config) -> Result<SemanticStatus> {
     let active = is_locked(&config.directories.cache, "semantic.lock")?;
     let mut report = SemanticStatus {
-        enabled: config.semantic(),
+        enabled: config.settings().semantic_enabled,
         active,
-        executor: config
-            .string("semantic", "executor")
-            .unwrap_or("builtin")
-            .into(),
+        executor: config.settings().embedding_executor.clone(),
         model: config
-            .string("semantic", "model")
+            .settings()
+            .embedding_model
+            .as_deref()
             .unwrap_or(BUILTIN_MODEL)
             .into(),
         state: State::Disabled,
@@ -1714,7 +1711,7 @@ pub fn status(config: &Config) -> Result<SemanticStatus> {
         chunks: None,
         reason: None,
     };
-    if !config.semantic() {
+    if !config.settings().semantic_enabled {
         return Ok(report);
     }
     if let Err(error) = coverage(config, &mut report) {
@@ -1798,7 +1795,7 @@ pub fn search(
     let empty = index.is_empty()?;
     if !fill_missing
         && !empty
-        && config.semantic()
+        && config.settings().semantic_enabled
         && !config.directories.cache.join("semantic").try_exists()?
     {
         bail!("semantic index has no embeddings for current history; use --refresh wait");
@@ -1864,14 +1861,11 @@ pub(crate) mod tests {
     fn empty_refresh_publishes_and_completes_without_inference() {
         let api = crate::test_support::EmbeddingServer::start(|_| true);
         let dir = tempfile::tempdir().unwrap();
-        let mut config =
-            Config::load(&crate::directories::Directories::isolated(dir.path())).unwrap();
-        config.document = format!(
-            "[search]\nsemantic=true\n[semantic]\nexecutor='{}'\nmodel='test'\n",
-            api.url
-        )
-        .parse()
-        .unwrap();
+        let config = crate::test_support::embedding_config(
+            &crate::directories::Directories::isolated(dir.path()),
+            &api.url,
+            "test",
+        );
         let path = dir.path().join("empty.jsonl");
         fs::write(
             &path,
@@ -1905,14 +1899,11 @@ pub(crate) mod tests {
         for replace_first in [false, true] {
             let api = EmbeddingServer::start(|_| true);
             let dir = tempfile::tempdir().unwrap();
-            let mut config =
-                Config::load(&crate::directories::Directories::isolated(dir.path())).unwrap();
-            config.document = format!(
-                "[search]\nsemantic=true\n[semantic]\nexecutor='{}'\nmodel='test'\n",
-                api.url
-            )
-            .parse()
-            .unwrap();
+            let config = crate::test_support::embedding_config(
+                &crate::directories::Directories::isolated(dir.path()),
+                &api.url,
+                "test",
+            );
             let path = dir.path().join("history.jsonl");
             let write = |count: usize, replace: bool| {
                 let mut text =
