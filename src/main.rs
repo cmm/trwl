@@ -709,7 +709,11 @@ fn main() {
         });
     if let Err(error) = result {
         if matches!(cli.format, Format::Json | Format::Jsonl) {
-            eprintln!("{}", json!({"error": format!("{error:#}")}));
+            let detail = match error.downcast_ref::<cli::ReferenceError>() {
+                Some(reference) => reference.structured.clone(),
+                None => format!("{error:#}"),
+            };
+            eprintln!("{}", json!({"error": detail}));
         } else {
             eprintln!("trwl: {error:#}");
         }

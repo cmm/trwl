@@ -22,10 +22,10 @@
 //! byte ranges of that text and are restored for full retrieval.
 
 use crate::{
-    cli::{CompactionAnchor, Filters},
+    cli::{CompactionAnchor, Entity, Filters, Reference},
     config::{Config, Source, is_locked, lock},
     providers,
-    record::{ConversationMessage, EventType, Provider, Record, digest},
+    record::{ConversationMessage, EventType, Provider, Record, TRWL_ID_LEN, digest},
     redaction::SourceSpans,
     report::{Diagnostic, ImportReport, ImportSource, LexicalStatus, Outcome, State},
     workspace,
@@ -894,11 +894,12 @@ impl ReadIndex {
     ) -> Result<Box<dyn Query>> {
         let f = self.fields;
         let term = |field, value: &str| term_query(Term::from_field_text(field, value));
-        let session = |id: &str| {
-            Box::new(BooleanQuery::new(vec![
+        let session = |reference: &Reference| match reference {
+            Reference::Trwl(id) => term(f.session, id),
+            Reference::Bare(id) => Box::new(BooleanQuery::new(vec![
                 (Occur::Should, term(f.session, id)),
                 (Occur::Should, term(f.native_session, id)),
-            ])) as Box<dyn Query>
+            ])) as Box<dyn Query>,
         };
         let mut clauses = vec![
             (Occur::Must, Box::new(AllQuery) as Box<dyn Query>),
@@ -1030,11 +1031,16 @@ impl ReadIndex {
                     .addresses(&*query)?
                     .into_iter()
                     .next()
-                    .with_context(|| format!("compaction event not found: {id}"))?;
+                    .with_context(|| {
+                        Entity::Event
+                            .reference_error(id, |id| format!("compaction event not found: {id}"))
+                    })?;
                 let record = self.summary(address)?;
                 ensure!(
                     record.event_type == EventType::Compaction,
-                    "event is not a compaction boundary: {id}"
+                    Entity::Event.reference_error(id, |id| format!(
+                        "event is not a compaction boundary: {id}"
+                    ))
                 );
                 vec![(record.session_id, record.sequence)]
             }
@@ -1449,7 +1455,7 @@ impl ReadIndex {
             !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid trwl reference {id:?}"
         );
-        Ok(if id.len() == 64 {
+        Ok(if id.len() == TRWL_ID_LEN {
             term_query(Term::from_field_text(field, id))
         } else {
             Box::new(RegexQuery::from_pattern(&format!("{id}.*"), field)?)
@@ -1464,11 +1470,15 @@ impl ReadIndex {
             .collect())
     }
 
-    pub fn session_reference(&self, id: &str) -> Result<Vec<Record>> {
-        let mut clauses = vec![(
-            Occur::Should,
-            term_query(Term::from_field_text(self.fields.native_session, id)),
-        )];
+    pub fn session_reference(&self, reference: &Reference) -> Result<Vec<Record>> {
+        let mut clauses = Vec::new();
+        if let Reference::Bare(id) = reference {
+            clauses.push((
+                Occur::Should,
+                term_query(Term::from_field_text(self.fields.native_session, id)),
+            ));
+        }
+        let id = reference.id();
         if id.bytes().all(|b| b.is_ascii_hexdigit()) {
             clauses.push((
                 Occur::Should,

@@ -10,7 +10,7 @@
 //! relationships.
 
 use crate::{
-    cli::{Backend, Entity, Filters, ListKind, Search},
+    cli::{Backend, Entity, Filters, ListKind, Reference, Search},
     config::Config,
     record::{Record, timestamp},
     report::{
@@ -317,26 +317,33 @@ fn chronological(records: &mut [Record]) {
     });
 }
 
-pub fn resolve(root: &Path, kind: Entity, prefix: &str) -> Result<Record> {
+pub fn resolve(root: &Path, kind: Entity, value: &str) -> Result<Record> {
+    let reference = kind.parse_reference(value)?;
     let index = ReadIndex::open(root)?.context("no history index")?;
-    resolve_in(&index, kind, prefix)
+    resolve_in(&index, kind, &reference)
 }
 
-fn resolve_in(index: &ReadIndex, kind: Entity, prefix: &str) -> Result<Record> {
-    ensure!(!prefix.is_empty(), "empty record reference");
+fn resolve_in(index: &ReadIndex, kind: Entity, reference: &Reference) -> Result<Record> {
+    let id = reference.id();
+    ensure!(!id.is_empty(), "empty record reference");
     let mut matching = match kind {
-        Entity::Event => index.event_reference(prefix)?,
-        Entity::Session => index.session_reference(prefix)?,
+        Entity::Event => index.event_reference(id)?,
+        Entity::Session => index.session_reference(reference)?,
     };
     chronological(&mut matching);
     let first = matching.first().context("record reference not found")?;
-    ensure!(
-        matching.iter().all(|r| match kind {
-            Entity::Event => r.event_id == first.event_id,
-            Entity::Session => r.session_id == first.session_id,
-        }),
-        "ambiguous record reference {prefix:?}"
-    );
+    if matching.iter().any(|r| match kind {
+        Entity::Event => r.event_id != first.event_id,
+        Entity::Session => r.session_id != first.session_id,
+    }) {
+        let message = |id: &str| format!("ambiguous record reference {id:?}");
+        if matches!((kind, reference), (Entity::Session, Reference::Bare(_)))
+            && matching.iter().any(|r| r.provider_session_id == id)
+        {
+            bail!(message(id));
+        }
+        bail!(kind.reference_error(id, message));
+    }
     matching
         .into_iter()
         .next()
@@ -344,8 +351,9 @@ fn resolve_in(index: &ReadIndex, kind: Entity, prefix: &str) -> Result<Record> {
 }
 
 pub fn show(root: &Path, kind: Entity, id: &str, window: usize) -> Result<Report> {
+    let reference = kind.parse_reference(id)?;
     let index = ReadIndex::open(root)?.context("no history index")?;
-    let record = resolve_in(&index, kind, id)?;
+    let record = resolve_in(&index, kind, &reference)?;
     if matches!(kind, Entity::Event) {
         let event = record.project()?;
         let events = if window == 0 {
@@ -593,8 +601,11 @@ mod tests {
         let record = index.all().unwrap().remove(0);
         let check = |session: Option<&str>, exclude: &[&str]| {
             let filters = Filters {
-                session: session.map(Into::into),
-                exclude_session: exclude.iter().map(|s| s.to_string()).collect(),
+                session: session.map(|id| Reference::Bare(id.into())),
+                exclude_session: exclude
+                    .iter()
+                    .map(|s| Reference::Bare(s.to_string()))
+                    .collect(),
                 content_scope: crate::record::ContentScope::All,
                 ..Default::default()
             };
@@ -793,15 +804,19 @@ mod tests {
         }
         let prefix = prefixes.iter().find(|(_, count)| **count > 1).unwrap().0;
         assert!(
-            resolve_in(&index, Entity::Event, prefix)
+            resolve_in(&index, Entity::Event, &Reference::Bare((*prefix).into()))
                 .unwrap_err()
                 .to_string()
                 .contains("ambiguous")
         );
         assert_eq!(
-            resolve_in(&index, Entity::Event, &records[0].event_id)
-                .unwrap()
-                .event_id,
+            resolve_in(
+                &index,
+                Entity::Event,
+                &Reference::Bare(records[0].event_id.clone())
+            )
+            .unwrap()
+            .event_id,
             records[0].event_id
         );
         let path = dir.path().join("pi.jsonl");
@@ -818,15 +833,19 @@ mod tests {
         let config = Config::load(&crate::directories::Directories::isolated(dir.path())).unwrap();
         let next = import(&config, Provider::Pi, &path);
         assert!(
-            resolve_in(&next, Entity::Session, "native")
+            resolve_in(&next, Entity::Session, &Reference::Bare("native".into()))
                 .unwrap_err()
                 .to_string()
                 .contains("ambiguous")
         );
         assert_eq!(
-            resolve_in(&next, Entity::Session, &records[0].session_id)
-                .unwrap()
-                .provider,
+            resolve_in(
+                &next,
+                Entity::Session,
+                &Reference::Bare(records[0].session_id.clone())
+            )
+            .unwrap()
+            .provider,
             crate::record::Provider::Codex
         );
     }

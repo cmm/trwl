@@ -1,5 +1,5 @@
 use crate::{
-    cli::{Backend, Format},
+    cli::{Backend, Entity, Format},
     report::*,
     workspace::Root,
 };
@@ -187,11 +187,11 @@ fn search(r: &SearchReport, heading: &str) -> String {
         output.push_str(&format!(
             "{heading}{}. {}\n{} · {} · {}\nSession: {}\nWorkspace root: {}\n\n{}\n\n",
             row.rank,
-            row.trwl_event_id,
+            Entity::Event.reference(&row.trwl_event_id),
             row.provider,
             row.timestamp,
             row.event_type,
-            row.trwl_session_id,
+            Entity::Session.reference(&row.trwl_session_id),
             workspace_root_text(row.workspace_root.as_ref()),
             row.snippet
         ));
@@ -206,7 +206,7 @@ fn events(rows: &[OutputRecord], cursor: Option<&str>, heading: &str) -> String 
     for r in rows {
         output.push_str(&format!(
             "{heading}{} {}\n{} · {} · {}\nSession: {}\n\n{}\n\n",
-            r.event_id,
+            Entity::Event.reference(&r.event_id),
             r.role
                 .as_ref()
                 .map(crate::record::Role::as_str)
@@ -214,7 +214,7 @@ fn events(rows: &[OutputRecord], cursor: Option<&str>, heading: &str) -> String 
             r.provider,
             r.occurred_at,
             r.event_type,
-            r.session_id,
+            Entity::Session.reference(&r.session_id),
             r.text
         ));
     }
@@ -229,7 +229,7 @@ fn sessions(r: &SessionsPage, heading: &str) -> String {
     for s in &r.sessions {
         output.push_str(&format!(
             "{heading}{}\n{} · {}\nWorkspace: {}\nWorkspace root: {}\n\n",
-            s.trwl_session_id,
+            Entity::Session.reference(&s.trwl_session_id),
             s.provider,
             s.provider_session_id,
             s.workspace,
@@ -242,8 +242,8 @@ fn sessions(r: &SessionsPage, heading: &str) -> String {
 fn location(r: &Location) -> String {
     let mut output = format!(
         "Event: {}\nSession: {}\nProvider: {}\nProvider session: {}\nSource: {} ({})\nWorkspace: {}\n",
-        r.trwl_event_id,
-        r.trwl_session_id,
+        Entity::Event.reference(&r.trwl_event_id),
+        Entity::Session.reference(&r.trwl_session_id),
         r.provider,
         r.provider_session_id,
         r.source.path.display(),
@@ -259,7 +259,10 @@ fn location(r: &Location) -> String {
     optional_line(
         &mut output,
         "Parent session",
-        r.parent_trwl_session_id.as_deref(),
+        r.parent_trwl_session_id
+            .as_deref()
+            .map(|id| Entity::Session.reference(id))
+            .as_deref(),
     );
     output
 }

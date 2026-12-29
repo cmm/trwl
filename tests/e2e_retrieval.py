@@ -1,6 +1,7 @@
 """Import and retrieve OpenCode SQLite messages, tools, and a child session."""
 
 import json
+import re
 import sqlite3
 
 from e2e_providers import write_jsonl
@@ -108,6 +109,35 @@ def retrieval(case):
     )
     case.check("complete messages and child-parent identity via search/show/locate")
 
+    event_ref = f"trwl:event:{selected['trwl_event_id']}"
+    session_ref = f"trwl:session:{parent_id}"
+    for fmt in ("text", "markdown"):
+        search = case.command(
+            "search", "quartzorchard", "--refresh", "off", "--format", fmt
+        ).stdout
+        require(
+            event_ref in search.split() and session_ref in search.split(),
+            f"missing copyable references in {fmt} search: {search}",
+        )
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", selected["trwl_event_id"])
+        and re.fullmatch(r"[0-9a-f]{64}", parent_id),
+        "JSON IDs must remain bare",
+    )
+    for ref in (event_ref, f"trwl:event:{selected['trwl_event_id'][:12]}"):
+        require(case.json_command("locate", "event", ref) == location, ref)
+    for args, expected in [
+        (("show", "session", event_ref), "trwl:session:"),
+        (("locate", "event", session_ref), "trwl:event:"),
+        (("list", "events", "--exclude-session", event_ref), "trwl:session:"),
+        (("list", "events", "--session", session_ref[:-1]), "complete"),
+    ]:
+        result = case.command(*args, expect_failure=True)
+        require(expected in result.stderr, result.stderr)
+    case.check(
+        "typed search references round-trip and reject wrong kinds and short filters"
+    )
+
     window = case.json_command(
         "show", "event", selected["trwl_event_id"], "--window", "1"
     )
@@ -176,7 +206,12 @@ def retrieval(case):
             == transcript["events"][max(0, position - 1) : position + 2],
             "window differs from transcript at a tie or session boundary",
         )
-    for reference in (PARENT, parent_id[:12]):
+    for reference in (
+        PARENT,
+        parent_id[:12],
+        session_ref,
+        f"trwl:session:{parent_id[:12]}",
+    ):
         require(
             case.json_command("show", "session", reference) == transcript,
             "session reference changed transcript or representative location",
@@ -210,6 +245,11 @@ def retrieval(case):
         export,
     )
     markdown = export.read_text()
+    for output in (text, markdown):
+        require(
+            event_ref in output.split() and session_ref in output.split(),
+            "transcript lost typed references",
+        )
     # Accept display indentation; JSON retrieval above checks the exact text.
     text = "\n".join(line.lstrip() for line in text.splitlines())
     for body in (BEFORE, TEXT, AFTER, TOOL_INPUT["command"], TOOL_OUTPUT):
@@ -261,6 +301,20 @@ def retrieval(case):
         "history verifier included selected content",
     )
     redacted_retrieval(case)
+
+    # A native session ID can be another session's full trwl ID.
+    fixture.session(parent_id)
+    fixture.message(parent_id, "msg_collision", "collisionbeacon")
+    case.command("import", "--provider", "opencode", "--path", fixture.path)
+    require(
+        case.json_command("locate", "session", session_ref)["provider_session_id"]
+        == PARENT,
+        "typed lookup matched a native ID",
+    )
+    for ref, expected in [(parent_id, {PARENT, parent_id}), (session_ref, {PARENT})]:
+        rows = case.json_command("list", "sessions", "--session", ref)["sessions"]
+        require({row["provider_session_id"] for row in rows} == expected, ref)
+    case.check("only bare session inputs also match native IDs")
 
 
 def listing_validation(parent):

@@ -28,16 +28,17 @@ See [INSTALL.md](INSTALL.md) for build & install instructions.
 ```sh
 trwl setup --wait
 trwl search "connection pool"
-trwl show session SESSION_ID
+trwl show session trwl:session:ID
 ```
 
 `setup --wait` imports every configured and discovered history and waits for
 the import to finish.
 
 By default a search outputs one match per session, with event and
-session IDs and a snippet. Copy a session ID into `show session` to
-read the conversation, or `show event` with `--window 5` for
-surrounding context. Searches cover the current workspace by default;
+session references and a snippet. Copy the `trwl:session:ID` reference
+into `show session` to read the conversation, or the `trwl:event:ID`
+reference into `show event` with `--window 5` for surrounding context.
+Searches cover the current workspace by default;
 `--workspace '**'` searches all history (see [Workspace
 selection](#workspace-selection)).
 
@@ -50,7 +51,7 @@ and `hybrid` combines both.
 ```sh
 trwl search "connection pool" --events --refresh wait
 trwl search "connection pool" --provider opencode --since YYYY-MM-DD
-trwl search "connection pool" --session SESSION_ID
+trwl search "connection pool" --session trwl:session:ID
 trwl search "connection pool" --file src/database.rs
 trwl search "why do requests wait for connections?" --backend hybrid
 ```
@@ -68,10 +69,9 @@ trwl search "why do requests wait for connections?" --backend hybrid
   (records that mention a file) and `--primary-only`. Dates are
   `YYYY-MM-DD` UTC days, inclusive on both ends, or RFC 3339
   timestamps.
-- **Session IDs:** `--session` and `--exclude-session` take either
-  the trwl session ID or the provider's native one; the value is
-  matched against both, and the complete ID is required — prefixes
-  are not accepted.
+- **Session IDs:** `--session` and `--exclude-session` require complete
+  IDs. `trwl:session:ID` matches only the trwl session ID. A bare
+  value matches either the trwl ID or the provider's native session ID.
 - **Refresh:** `off` reads the current index; `wait` imports before
   searching; `background` (the default) searches indexed history and
   starts the updater in automatic mode.
@@ -81,11 +81,12 @@ trwl search "why do requests wait for connections?" --backend hybrid
   any other session. Exclusions do not extend to child sessions
   automatically.
 
-Text results contain event and session IDs, the workspace root,
+Text results contain event and session references, the workspace root,
 retrieval mode and snippets around matches.
 
 Use `--event-type compaction` to find boundaries and summaries, and
-`--before-compaction` / `--after-compaction` to select session segments.
+`--before-compaction` / `--after-compaction` with `latest` or a complete
+compaction event reference (`trwl:event:ID` or bare ID) to select session segments.
 See `trwl search --help` for bounds.
 
 ### Workspace selection
@@ -112,13 +113,15 @@ unreadable or relative at import time gets no root, and only
 ## Reading transcripts
 
 ```sh
-trwl show event EVENT_ID --window 5
-trwl show session SESSION_ID
-trwl locate event EVENT_ID
-trwl show session SESSION_ID --format markdown --out conversation.md
+trwl show event trwl:event:abcdef123456 --window 5
+trwl show session trwl:session:ID
+trwl locate event trwl:event:abcdef123456
+trwl show session trwl:session:ID --format markdown --out conversation.md
 ```
 
-`show` and `locate` accept unambiguous ID prefixes. `show` retrieves stored
+`show` and `locate` accept unambiguous abbreviations of trwl IDs, as in
+the event examples above. Bare trwl IDs and complete native session IDs
+also work. `show` retrieves stored
 events without reopening the original input. `locate` reports the trwl
 and provider identities, the source path, the original workspace directory
 and the canonical root. `--out PATH` writes any format to a file (see
@@ -234,7 +237,8 @@ fall back to lexical results, reporting the reason in
 readable entries; status commands print readiness summaries; source
 and import commands print source paths and results. `--format
 markdown` adds headings to entries and status sections. `--out PATH`
-writes the selected format to a file.
+writes the selected format to a file. Text and Markdown use `trwl:session:ID`
+and `trwl:event:ID`; JSON and JSONL contain bare IDs.
 
 `--format json` emits one JSON document, including result arrays and metadata.
 `--format jsonl` emits one JSON object per row followed by a completion record:

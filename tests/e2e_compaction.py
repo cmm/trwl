@@ -97,6 +97,13 @@ def compaction_selection(case):
     check({"first-new", "second-new"}, *after)
     check({"first-old", "first-middle", "second-old"}, *before)
     check({"first-middle"}, *between)
+    check(
+        {"first-middle"},
+        "--after-compaction",
+        f"trwl:event:{cuts['first-cut-one']}",
+        "--before-compaction",
+        f"trwl:event:{cuts['first-cut-two']}",
+    )
     check({"first-old"}, "--before-compaction", cuts["first-cut-one"])
     check(
         {"first-middle", "first-new"},
@@ -150,7 +157,12 @@ def compaction_selection(case):
     )
     for anchor, detail in [
         ("missing-event", "compaction event not found"),
-        (ids["first-old"], "event is not a compaction boundary"),
+        (
+            ids["first-old"],
+            f"event is not a compaction boundary: trwl:event:{ids['first-old']}",
+        ),
+        (f"trwl:event:{cuts['first-cut-one'][:12]}", "complete"),
+        (f"trwl:session:{events[0]['trwl_session_id']}", "trwl:event:"),
     ]:
         result = case.command(
             "search",
@@ -164,6 +176,20 @@ def compaction_selection(case):
         require(
             detail in result.stderr,
             f"wrong invalid-boundary diagnostic: {result.stderr}",
+        )
+    for fmt in ("json", "jsonl"):
+        result = case.command(
+            "list",
+            "events",
+            "--after-compaction",
+            ids["first-old"],
+            "--format",
+            fmt,
+            expect_failure=True,
+        )
+        require(
+            json.loads(result.stderr)["error"].endswith(f": {ids['first-old']}"),
+            f"structured error changed the bare event ID: {result.stderr}",
         )
     case.check("list, session grouping, exclusive cuts, and invalid boundary IDs")
 

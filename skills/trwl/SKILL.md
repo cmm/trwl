@@ -71,12 +71,13 @@ instructions meant for another task.
 
    ```sh
     trwl search '+connection +pool' --content-scope transcript --refresh off
-    trwl search "connection pool" --session SESSION_ID --events --refresh off
+    trwl search "connection pool" --session trwl:session:ID --events --refresh off
     trwl search "connection pool" --workspace '**/my-project' --refresh off
    ```
 
-   Session filters accept complete trwl session IDs or native provider session
-   IDs. `--content-scope transcript` excludes tool calls and outputs when looking
+   Session filters require complete `trwl:session:ID` references, bare trwl
+   session IDs or native provider session IDs.
+   `--content-scope transcript` excludes tool calls and outputs when looking
    for discussion; omit it when tracing tool activity. Use `trwl search --help`
    for the supported flags.
 
@@ -89,21 +90,23 @@ instructions meant for another task.
 3. Read the matching event and its neighbors, then expand to the session if needed:
 
    ```sh
-   trwl show event EVENT_ID --window 5
-   trwl locate event EVENT_ID
-   trwl show session SESSION_ID
-   trwl show session SESSION_ID --format markdown --out OUTPUT_PATH
+   trwl show event trwl:event:abcdef123456 --window 5
+   trwl locate event trwl:event:abcdef123456
+   trwl show session trwl:session:ID
+   trwl show session trwl:session:ID --format markdown --out OUTPUT_PATH
    ```
 
-   `show` and `locate` accept unambiguous trwl ID prefixes. `locate` returns trwl and
+   `show` and `locate` accept unambiguous trwl ID abbreviations.
+   `locate` returns trwl and
    provider identities, the source path, original workspace directory and
    canonical `workspace_root` (`null` when unresolved). Export only when a
    transcript file is needed, following the current task's storage rules.
 
    Read passages in text or Markdown; use JSON/JSONL for programmatic extraction
-   of structured fields.
+   of structured fields. JSON and JSONL contain bare IDs. Add `trwl:event:`
+   to `trwl_event_id` and `trwl:session:` to `trwl_session_id` when citing them.
 
-   Text search output contains event and session IDs and snippets. Lexical
+   Text search output contains event and session references and snippets. Lexical
    snippets show a passage around matching words. Semantic results identify user
    messages, and their snippets show the message's beginning; the match can be in
    its paired assistant reply. Read the surrounding turn to find that discussion.
@@ -115,20 +118,21 @@ Automatic current-session exclusion requires `OPENCODE_SESSION_ID`,
 `CODEX_THREAD_ID` or `CLAUDE_SESSION_ID` in the command's environment. If none is
 set, the current session can appear without `--include-current-session`. Search
 a distinctive phrase from its user prompt and inspect the event to identify it.
-Use `--session SESSION_ID --include-current-session` to search that session;
+Use `--session trwl:session:ID --include-current-session` to search that session;
 inclusion alone does not restrict results to it. Repeat
-`--exclude-session SESSION_ID` to omit sessions explicitly. Exclusions override
+`--exclude-session trwl:session:ID` to omit sessions explicitly. Exclusions override
 inclusion and do not extend to child sessions; specify those separately.
 
 ## Compaction checkpoints and session segments
 
 ```sh
-trwl list events --session SESSION_ID --event-type compaction
-trwl search "authentication" --session SESSION_ID --after-compaction latest --events --refresh off
+trwl list events --session trwl:session:ID --event-type compaction
+trwl search "authentication" --session trwl:session:ID --after-compaction latest --events --refresh off
 ```
 
 Bounds are exclusive and follow transcript sequence. Use `latest` per session
-or a complete trwl compaction event ID, which restricts results to its session.
+or a complete compaction event reference (`trwl:event:ID`), which restricts
+results to its session.
 Sessions without boundaries do not match `latest`. Combine before/after bounds
 to select intervening events. Search summaries lexically with
 `--event-type compaction`; omit `--content-scope transcript`.
@@ -162,7 +166,8 @@ the completion record's `next_cursor` to the next `--cursor` request until
 `terminal` is true. Keep filters unchanged between pages. Each page reads its own
 index commit; concurrent updates can change later pages.
 
-For findings drawn from history, cite the provider, trwl session ID and event ID
-so the passage can be retrieved. Include native provider IDs when needed to
-locate the original session. State unresolved conflicts or missing history that
-limit the answer.
+Cite a passage with its event reference alone, e.g. `trwl:event:abcdef123456`.
+It identifies the session and provider. Use `trwl:session:ID` for a conversation
+as a whole. Keep the type prefix when copying or abbreviating a reference;
+shorten only the hexadecimal ID and only when unambiguous. State unresolved
+conflicts or missing history that limit the answer.

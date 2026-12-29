@@ -123,6 +123,9 @@ pub fn is_text_part(part: &Value) -> bool {
     )
 }
 
+/// Hexadecimal length of a session or event ID.
+pub const TRWL_ID_LEN: usize = 64;
+
 /// Hash strings with length prefixes so field boundaries affect the digest.
 pub fn digest(parts: &[&str]) -> String {
     let mut hash = Sha256::new();

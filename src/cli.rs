@@ -1,4 +1,4 @@
-use crate::record::{ContentScope, EventType, IndexMode, Provider};
+use crate::record::{ContentScope, EventType, IndexMode, Provider, TRWL_ID_LEN};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -44,6 +44,8 @@ pub enum Command {
     Show {
         #[arg(value_enum)]
         kind: Entity,
+        /// trwl:event:ID or trwl:session:ID (unambiguous abbreviations allowed),
+        /// a bare trwl ID, or a complete native session ID
         id: String,
         #[arg(long, default_value_t = 0)]
         window: usize,
@@ -51,6 +53,8 @@ pub enum Command {
     Locate {
         #[arg(value_enum)]
         kind: Entity,
+        /// trwl:event:ID or trwl:session:ID (unambiguous abbreviations allowed),
+        /// a bare trwl ID, or a complete native session ID
         id: String,
     },
     List {
@@ -98,6 +102,95 @@ pub enum Entity {
     Event,
     Session,
 }
+
+#[derive(Clone, Debug)]
+pub enum Reference {
+    Trwl(String),
+    Bare(String),
+}
+
+impl Reference {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Trwl(id) | Self::Bare(id) => id,
+        }
+    }
+}
+
+// Runtime errors are also emitted as JSON, where IDs must stay bare.
+#[derive(Debug)]
+pub struct ReferenceError {
+    human: String,
+    pub structured: String,
+}
+
+impl std::fmt::Display for ReferenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.human)
+    }
+}
+
+impl std::error::Error for ReferenceError {}
+
+fn valid_id(id: &str) -> bool {
+    (1..=TRWL_ID_LEN).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl Entity {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Event => "trwl:event:",
+            Self::Session => "trwl:session:",
+        }
+    }
+
+    pub fn reference(self, id: &str) -> String {
+        format!("{}{id}", self.prefix())
+    }
+
+    pub fn reference_error(self, id: &str, message: impl Fn(&str) -> String) -> ReferenceError {
+        ReferenceError {
+            human: if valid_id(id) {
+                message(&self.reference(id))
+            } else {
+                message(id)
+            },
+            structured: message(id),
+        }
+    }
+
+    pub fn parse_reference(self, value: &str) -> anyhow::Result<Reference> {
+        let Some(id) = value.strip_prefix(self.prefix()) else {
+            if value.starts_with(Self::Event.prefix()) || value.starts_with(Self::Session.prefix())
+            {
+                anyhow::bail!("expected {}ID, got {value:?}", self.prefix());
+            }
+            return Ok(Reference::Bare(value.into()));
+        };
+        anyhow::ensure!(
+            valid_id(id),
+            "invalid trwl reference {value:?}: expected 1 to {TRWL_ID_LEN} hexadecimal digits"
+        );
+        Ok(Reference::Trwl(id.into()))
+    }
+
+    fn complete_reference(self, value: &str) -> anyhow::Result<Reference> {
+        let reference = self.parse_reference(value)?;
+        if let Reference::Trwl(id) = &reference {
+            anyhow::ensure!(
+                id.len() == TRWL_ID_LEN,
+                "expected a complete {}ID ({TRWL_ID_LEN} hexadecimal digits)",
+                self.prefix()
+            );
+        }
+        Ok(reference)
+    }
+}
+
+fn session_filter(value: &str) -> anyhow::Result<Reference> {
+    Entity::Session.complete_reference(value)
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 pub enum ListKind {
     Events,
@@ -147,13 +240,15 @@ pub enum CompactionAnchor {
 }
 
 impl std::str::FromStr for CompactionAnchor {
-    type Err = String;
+    type Err = anyhow::Error;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "latest" => Ok(Self::Latest),
-            "" => Err("expected 'latest' or a trwl compaction event ID".into()),
-            id => Ok(Self::Event(id.into())),
+            "" => anyhow::bail!("expected 'latest' or a trwl compaction event ID"),
+            _ => match Entity::Event.complete_reference(value)? {
+                Reference::Trwl(id) | Reference::Bare(id) => Ok(Self::Event(id)),
+            },
         }
     }
 }
@@ -162,10 +257,12 @@ impl std::str::FromStr for CompactionAnchor {
 pub struct Filters {
     #[arg(long, value_enum)]
     pub provider: Vec<Provider>,
-    #[arg(long)]
-    pub session: Option<String>,
-    #[arg(long)]
-    pub exclude_session: Vec<String>,
+    /// Select a complete trwl:session:ID, bare trwl session ID or native session ID
+    #[arg(long, value_parser = session_filter)]
+    pub session: Option<Reference>,
+    /// Exclude a complete trwl:session:ID, bare trwl session ID or native session ID
+    #[arg(long, value_parser = session_filter)]
+    pub exclude_session: Vec<Reference>,
     /// Select canonical workspace roots with case-insensitive pathname globs;
     /// repeat to combine with OR. Defaults to the current workspace. Quote '**'
     /// to search all history, including unresolved roots. '*' stays within one
@@ -179,13 +276,13 @@ pub struct Filters {
     #[arg(long)]
     pub until: Option<String>,
     /// Select events strictly after a compaction in transcript order. Use a complete
-    /// trwl event ID to select its session, or 'latest' for each session's last boundary.
+    /// trwl:event:ID (or bare event ID) to select its session, or 'latest' for each session's last boundary.
     /// Sessions without a boundary do not match 'latest'.
     /// Boundaries are resolved independently of date and content filters.
     #[arg(long, value_name = "latest|EVENT_ID")]
     pub after_compaction: Option<CompactionAnchor>,
     /// Select events strictly before a compaction in transcript order. Use a complete
-    /// trwl event ID to select its session, or 'latest' for each session's last boundary.
+    /// trwl:event:ID (or bare event ID) to select its session, or 'latest' for each session's last boundary.
     /// Sessions without a boundary do not match 'latest'.
     /// Boundaries are resolved independently of date and content filters.
     #[arg(long, value_name = "latest|EVENT_ID")]
